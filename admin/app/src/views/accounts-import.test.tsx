@@ -26,14 +26,14 @@ const json = (body: unknown, status = 200) =>
 // Radix 弹层会给 body 加 pointer-events:none，默认的 userEvent 会拒绝点击
 const user = () => userEvent.setup({ pointerEventsCheck: 0 });
 
-function renderDialog(realm?: 'cn' | 'intl') {
+function renderDialog(realm?: 'cn' | 'intl', engine: 'wb' | 'qd' | 'trae' = 'wb') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: 0 } } });
   const onClose = vi.fn();
   render(
     <QueryClientProvider client={qc}>
       <LangProvider>
         <ToastProvider>
-          <ImportDialog open={true} onClose={onClose} engine="wb" realm={realm} />
+          <ImportDialog open={true} onClose={onClose} engine={engine} realm={realm} />
         </ToastProvider>
       </LangProvider>
     </QueryClientProvider>,
@@ -129,5 +129,31 @@ describe('ImportDialog', () => {
     const startCall = calls.find((c) => c.method === 'POST' && c.url.includes('/login/start'));
     expect(startCall).toBeTruthy();
     expect(JSON.parse(startCall!.body || '{}')).toEqual({ realm: 'intl' });
+  });
+
+  it('OAuth (trae)：仅返回 authorization_url（无 authUrl）时正常显示授权链接且不报失败', async () => {
+    mockFetch((url) => {
+      if (url.includes('/login/start')) {
+        return json({ state: 'st-trae-1', authorization_url: 'https://www.trae.cn/authorization?login_trace_id=st-trae-1' });
+      }
+      if (url.includes('/login/poll')) return json({ status: 'pending' });
+      return json({});
+    });
+    renderDialog('cn', 'trae');
+
+    const oauthTab = screen.getAllByRole('tab').find((t) => /OAuth/.test(t.textContent || ''))!;
+    await user().click(oauthTab);
+    const start = await screen.findByRole('button', { name: /打开授权链接|open auth link/i });
+    await user().click(start);
+
+    await waitFor(() =>
+      expect(document.body.textContent).toContain('https://www.trae.cn/authorization?login_trace_id=st-trae-1'),
+    );
+    expect(document.querySelector('[role=status]')).toBeNull();
+    expect(window.open).toHaveBeenCalledWith(
+      'https://www.trae.cn/authorization?login_trace_id=st-trae-1',
+      '_blank',
+      'noopener,noreferrer',
+    );
   });
 });

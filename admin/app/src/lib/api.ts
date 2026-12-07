@@ -461,7 +461,14 @@ export const pricingRefresh = (eng: Engine) =>
 
 /* ── OAuth 导入（第三种正规导入方式） ─────────────────────── */
 
-export type OAuthStart = { state?: string; authUrl?: string; realm?: string; platform?: string };
+export type OAuthStart = {
+  state?: string;
+  authUrl?: string;
+  authorization_url?: string;
+  verification_uri?: string;
+  realm?: string;
+  platform?: string;
+};
 export const oauthStart = (eng: Engine, realm?: string) =>
   post<OAuthStart>(API + "/" + eng + "/accounts/login/start", realm ? { realm: realm } : {});
 

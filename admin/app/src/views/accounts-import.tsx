@@ -121,11 +121,12 @@ export function ImportDialog(props: { open: boolean; onClose: () => void; engine
   const startOAuth = useMutation({
     mutationFn: function () { return oauthStart(props.engine, selectedRealm); },
     onSuccess: function (res) {
-      if (!res?.state || !res?.authUrl) { toast.push('err', t('accounts.import.oauthFailed', { detail: 'no url' })); return; }
-      setOauth({ state: res.state, url: res.authUrl });
+      const authUrl = res?.authUrl || res?.authorization_url || res?.verification_uri;
+      if (!res?.state || !authUrl) { toast.push('err', t('accounts.import.oauthFailed', { detail: 'no url' })); return; }
+      setOauth({ state: res.state, url: authUrl });
       setOauthStatus('pending');
       // 自动打开一次授权页；面板这边只等结果
-      window.open(res.authUrl, "_blank", "noopener,noreferrer");
+      window.open(authUrl, "_blank", "noopener,noreferrer");
     },
     onError: function (e) {
       const msg = (e as Error).message || '';
