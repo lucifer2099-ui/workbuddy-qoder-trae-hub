@@ -5,23 +5,30 @@ import { Button, Dialog, DialogContent, Field, Input, Textarea, useToast } from 
 import { useLang } from '@/lib/i18n';
 import {
   ENGINE_LABELS, importAccounts, importDesktop, importPat, oauthCancel, oauthPoll, oauthStart, scanDesktop,
-  type DesktopAccount, type Engine,
+  type DesktopAccount, type Engine, type Realm,
 } from '@/lib/api';
 
 /**
  * 导入账号：JSON 文件 / PAT / 桌面客户端扫描。
  * 三种方式都先「预检」再「确认」，避免一次性把脏数据灌进账号池。
  */
-export function ImportDialog(props: { open: boolean; onClose: () => void; engine: Engine }) {
+export function ImportDialog(props: { open: boolean; onClose: () => void; engine: Engine; realm?: Realm }) {
   const { t } = useLang();
   const toast = useToast();
   const qc = useQueryClient();
   const [tab, setTab] = useState<'json' | 'pat' | 'desktop' | 'oauth'>('json');
+  const [selectedRealm, setSelectedRealm] = useState<Realm>(props.realm ?? 'cn');
   const [raw, setRaw] = useState('');
   const [pat, setPat] = useState('');
   const [scanned, setScanned] = useState<DesktopAccount[] | null>(null);
   const [oauth, setOauth] = useState<{ state: string; url: string } | null>(null);
   const [oauthStatus, setOauthStatus] = useState<string>('');
+
+  useEffect(function () {
+    if (props.open) {
+      setSelectedRealm(props.realm ?? 'cn');
+    }
+  }, [props.open, props.realm]);
 
   function closeAll() {
     if (oauth) { void oauthCancel(props.engine, oauth.state).catch(function () { /* ignore */ }); }
@@ -112,7 +119,7 @@ export function ImportDialog(props: { open: boolean; onClose: () => void; engine
   }, [oauth]);
 
   const startOAuth = useMutation({
-    mutationFn: function () { return oauthStart(props.engine); },
+    mutationFn: function () { return oauthStart(props.engine, selectedRealm); },
     onSuccess: function (res) {
       if (!res?.state || !res?.authUrl) { toast.push('err', t('accounts.import.oauthFailed', { detail: 'no url' })); return; }
       setOauth({ state: res.state, url: res.authUrl });
@@ -262,9 +269,28 @@ export function ImportDialog(props: { open: boolean; onClose: () => void; engine
                 <p className="text-[10.5px] text-fg-mute">{t('accounts.import.oauthIframeHint')}</p>
               </div>
             ) : (
-              <Button variant="secondary" loading={startOAuth.isPending} onClick={function () { startOAuth.mutate(); }} icon={<ShieldCheck size={13} />}>
-                {t('accounts.import.oauthOpen')}
-              </Button>
+              <div className="flex flex-col gap-2">
+                <div role="tablist" aria-label={t('accounts.col.realm')} className="flex w-fit gap-1 rounded-md border border-line-faint p-0.5">
+                  {(['cn', 'intl'] as const).map(function (r) {
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        role="tab"
+                        aria-selected={selectedRealm === r}
+                        onClick={function () { setSelectedRealm(r); }}
+                        className={'cursor-pointer rounded px-2.5 py-0.5 text-[11px] transition-colors ' +
+                          (selectedRealm === r ? 'bg-surface-2 font-medium text-fg' : 'text-fg-dim hover:bg-surface-2/70')}
+                      >
+                        {t(r === 'cn' ? 'realm.cn.short' : 'realm.intl.short')}
+                      </button>
+                    );
+                  })}
+                </div>
+                <Button variant="secondary" loading={startOAuth.isPending} onClick={function () { startOAuth.mutate(); }} icon={<ShieldCheck size={13} />}>
+                  {t('accounts.import.oauthOpen')}
+                </Button>
+              </div>
             )}
             <p className="text-[10.5px] text-fg-mute">{t('accounts.import.oauthHint')}</p>
           </div>

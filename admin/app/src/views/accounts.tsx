@@ -430,7 +430,7 @@ export default function AccountsView() {
         ) : null}
       </Dialog>
       <AccountDetail account={detail} engine={engine} onClose={function () { setDetail(null); }} />
-      <ImportDialog open={importOpen} onClose={function () { setImportOpen(false); }} engine={engine} />
+      <ImportDialog open={importOpen} onClose={function () { setImportOpen(false); }} engine={engine} realm={realm} />
     </div>
   );
 }

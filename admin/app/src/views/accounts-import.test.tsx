@@ -26,14 +26,14 @@ const json = (body: unknown, status = 200) =>
 // Radix 弹层会给 body 加 pointer-events:none，默认的 userEvent 会拒绝点击
 const user = () => userEvent.setup({ pointerEventsCheck: 0 });
 
-function renderDialog() {
+function renderDialog(realm?: 'cn' | 'intl') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: 0 } } });
   const onClose = vi.fn();
   render(
     <QueryClientProvider client={qc}>
       <LangProvider>
         <ToastProvider>
-          <ImportDialog open={true} onClose={onClose} engine="wb" />
+          <ImportDialog open={true} onClose={onClose} engine="wb" realm={realm} />
         </ToastProvider>
       </LangProvider>
     </QueryClientProvider>,
@@ -88,13 +88,13 @@ describe('ImportDialog', () => {
     expect(calls.some((c) => c.method === 'POST')).toBe(false);
   });
 
-  it('OAuth：开始授权后展示授权链接并轮询 poll', async () => {
+  it('OAuth：开始授权后展示授权链接并轮询 poll，且携带默认 realm=cn', async () => {
     mockFetch((url) => {
       if (url.includes('/login/start')) return json({ state: 'st-1', authUrl: 'https://example.test/auth?state=st-1' });
       if (url.includes('/login/poll')) return json({ status: 'pending' });
       return json({});
     });
-    renderDialog();
+    renderDialog('cn');
 
     const tab = screen.getAllByRole('tab').find((t) => /OAuth/.test(t.textContent || ''))!;
     await user().click(tab);
@@ -102,8 +102,32 @@ describe('ImportDialog', () => {
     await user().click(start);
 
     await waitFor(() => expect(document.body.textContent).toContain('https://example.test/auth?state=st-1'));
+    const startCall = calls.find((c) => c.method === 'POST' && c.url.includes('/login/start'));
+    expect(startCall).toBeTruthy();
+    expect(JSON.parse(startCall!.body || '{}')).toEqual({ realm: 'cn' });
     await waitFor(() => {
       expect(calls.some((c) => c.url.includes('/login/poll') && c.url.includes('st-1'))).toBe(true);
     }, { timeout: 5000 });
+  });
+
+  it('OAuth：切换国际区域后，POST /accounts/login/start 携带 realm=intl', async () => {
+    mockFetch((url) => {
+      if (url.includes('/login/start')) return json({ state: 'st-2', authUrl: 'https://example.test/auth?state=st-2' });
+      if (url.includes('/login/poll')) return json({ status: 'pending' });
+      return json({});
+    });
+    renderDialog('cn');
+
+    const oauthTab = screen.getAllByRole('tab').find((t) => /OAuth/.test(t.textContent || ''))!;
+    await user().click(oauthTab);
+    const intlTab = screen.getAllByRole('tab').find((t) => /^(国际|INTL)$/i.test((t.textContent || '').trim()))!;
+    await user().click(intlTab);
+    const start = await screen.findByRole('button', { name: /打开授权链接|open auth link/i });
+    await user().click(start);
+
+    await waitFor(() => expect(document.body.textContent).toContain('https://example.test/auth?state=st-2'));
+    const startCall = calls.find((c) => c.method === 'POST' && c.url.includes('/login/start'));
+    expect(startCall).toBeTruthy();
+    expect(JSON.parse(startCall!.body || '{}')).toEqual({ realm: 'intl' });
   });
 });
