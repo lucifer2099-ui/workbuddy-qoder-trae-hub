@@ -220,7 +220,7 @@ def port_owner_hint(port):
 def restart_hint():
     """Launcher that stops every running copy first."""
     return "restart-wb-proxy.bat" if IS_WINDOWS else "./restart-wb-proxy.sh"
-CURRENT_REALM = os.environ.get("WB_PROXY_DEFAULT_REALM", "intl")
+CURRENT_REALM = os.environ.get("WB_PROXY_DEFAULT_REALM", "cn")
 def detect_model_realm(model_id):
     if not model_id:
         return CURRENT_REALM

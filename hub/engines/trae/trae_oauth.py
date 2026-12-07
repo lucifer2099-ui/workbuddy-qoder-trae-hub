@@ -657,6 +657,7 @@ class OAuthManager:
         return {
             "status": "pending",
             "state": state,
+            "authUrl": authorization_url,
             "authorization_url": authorization_url,
             "verification_uri": authorization_url,
             "redirect_uri": callback_uri,

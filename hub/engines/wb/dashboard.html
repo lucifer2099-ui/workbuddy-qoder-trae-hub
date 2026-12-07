@@ -2708,7 +2708,7 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '按启用状态、凭证有效期、限流、熔断与本地限额护栏计算，与账号列表的「启用」计数口径不同：启用但凭证失效或被护栏挡住的账号，在这里算不可用。': 'Computed from the enabled flag, credential expiry, rate limiting, circuit breaking and the local limit guards - a different rule from the "enabled" count in the account table: an account that is enabled but has an expired credential or is held back by a guard counts as unavailable here.',
     '（国内版）': '(China)',
     '国内版 (China)': 'China',
-    '国内版 (China) · copilot.tencent.com': 'China · copilot.tencent.com',
+    '国内版 (China) · www.workbuddy.cn': 'China · www.workbuddy.cn',
     '国内版成长任务与日常福利': 'China growth tasks and daily perks',
     '国内版任务与福利': 'China tasks and perks',
     '每日任务': 'Daily tasks',
@@ -3418,7 +3418,7 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '次 ·': 'calls ·',
     '次异常拦截': 'errors blocked',
     '次日 00:00 刷新': 'Resets at 00:00 the next day',
-    '正在向 copilot.tencent.com (国内版) 申请授权...': 'Requesting authorization from copilot.tencent.com (China)...',
+    '正在向 www.workbuddy.cn (国内版) 申请授权...': 'Requesting authorization from www.workbuddy.cn (China)...',
     '正在向 www.workbuddy.ai (国际版) 申请授权...': 'Requesting authorization from www.workbuddy.ai (Global)...',
     '正在向上游同步最新积分与权益包明细…': 'Syncing the latest credits and package details from upstream...',
     '正在打开文件…': 'Opening the file...',
@@ -5978,7 +5978,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
     <div id="tabCn" class="realm-card" onclick="switchViewRealm('cn')">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
         <span class="realm-badge-cn">国内版 (China)</span>
-        <span class="mono" style="font-size:11px;color:var(--dim)">copilot.tencent.com</span>
+        <span class="mono" style="font-size:11px;color:var(--dim)">www.workbuddy.cn</span>
         <span id="tabCnDefaultBadge" class="badge ok mini" style="font-weight:600;display:none">默认出口</span>
         <span id="tabCnViewBadge" class="badge warn mini" style="display:none">当前视图</span>
       </div>
@@ -8336,7 +8336,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
         <div style="display:flex;gap:18px;flex-wrap:wrap">
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
             <input type="radio" name="loginRealm" value="cn" id="radioCn" onchange="switchLoginRealm(this.value)">
-            <span><b>国内版</b> (copilot.tencent.com)</span>
+            <span><b>国内版</b> (www.workbuddy.cn)</span>
           </label>
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
             <input type="radio" name="loginRealm" value="intl" id="radioIntl" onchange="switchLoginRealm(this.value)">
@@ -8719,7 +8719,7 @@ async function triggerLoginForSelectedRealm(){
   if(s3) s3.className = "step";
 
   const s1Text = document.getElementById("step1Text");
-  if(s1Text) s1Text.textContent = isCn ? "正在向 copilot.tencent.com (国内版) 申请授权..." : "正在向 www.workbuddy.ai (国际版) 申请授权...";
+  if(s1Text) s1Text.textContent = isCn ? "正在向 www.workbuddy.cn (国内版) 申请授权..." : "正在向 www.workbuddy.ai (国际版) 申请授权...";
 
   try{
     const proxySel = document.getElementById("loginProxySlot");
@@ -8865,7 +8865,7 @@ function updateUI(){
   }
   const ep = document.getElementById("activeEndpoint");
   if(ep) ep.textContent = isIntlGw ? "https://www.workbuddy.ai/v2"
-    : (isCnGw ? "https://copilot.tencent.com/v2"
+    : (isCnGw ? "https://www.workbuddy.cn/v2"
               : ((window.CODEARTS_OVERVIEW || {}).base_url || "华为云 CodeArts"));
 
   const gwOptions = (window.REALM_OPTIONS && window.REALM_OPTIONS.length)
@@ -14956,7 +14956,7 @@ function renderDesktopScan(list, atrest){
   if(list.length){
     html += section('国际版 (Global) · www.workbuddy.ai',
                     valid.filter(d => d.realm !== 'cn'), '');
-    html += section('国内版 (China) · copilot.tencent.com',
+    html += section('国内版 (China) · www.workbuddy.cn',
                     valid.filter(d => d.realm === 'cn'), '');
   }
 

@@ -5549,7 +5549,7 @@ class AccountPool(object):
             self._login_slot_reserved.add(pick["id"])
         return pick["id"], pick["url"]
 
-    def start_login(self, realm="intl", platform="CLI", proxy_slot=None,
+    def start_login(self, realm="cn", platform="CLI", proxy_slot=None,
                     taken_slots=()):
         auto_slot = str(proxy_slot or "").strip() == LOGIN_SLOT_AUTO
         slot_id, proxy_url = self._login_proxy(proxy_slot, taken_slots)

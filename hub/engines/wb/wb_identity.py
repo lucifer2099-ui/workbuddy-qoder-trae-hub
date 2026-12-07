@@ -321,7 +321,7 @@ def normalize_product(value):
 
 
 #: 国内版对话侧上游的默认 base。
-CN_CHAT_BASE_DEFAULT = "https://copilot.tencent.com"
+CN_CHAT_BASE_DEFAULT = "https://www.workbuddy.cn"
 
 
 def _cn_chat_base_from_env():
