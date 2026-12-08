@@ -1062,9 +1062,24 @@ def _normalize_benefit(item):
                             if isinstance(value, (bool, int, float, str))}
         if not benefit["total"]:
             benefit["total"] = _as_int(
-                quota.get("advanced_model_request_limit")
+                quota.get("credits_limit")
+                or quota.get("advanced_model_request_limit")
                 or quota.get("premium_model_fast_request_limit")
                 or quota.get("basic_usage_limit"))
+    if not benefit["remain"] and benefit["total"]:
+        item_usage = item.get("usage")
+        if isinstance(item_usage, dict):
+            used_raw = None
+            for ukey in ("used_amount", "consumed_amount", "used",
+                         "credits_used", "advanced_model_request_usage",
+                         "basic_usage"):
+                if item_usage.get(ukey) is not None:
+                    used_raw = item_usage.get(ukey)
+                    break
+            if used_raw is not None:
+                benefit["remain"] = max(0, benefit["total"] - _as_int(used_raw))
+            elif quota.get("credits_limit") is not None and not item_usage:
+                benefit["remain"] = benefit["total"]
     return benefit
 
 
@@ -1149,10 +1164,44 @@ def _digest_entitlement(payload, source=""):
                 if normalized:
                     normalized["name"] = normalized["name"] or str(key)[:80]
                     benefits.append(normalized)
-    remain = _first_number(roots, ("remain", "remaining", "balance",
-                                   "credits", "credit", "quota_remain"))
-    total = _first_number(roots, ("total", "size", "quota", "total_quota",
-                                  "limit"))
+    remain = 0
+    total = 0
+    usage_summary = None
+    for root in roots:
+        if isinstance(root, dict) and isinstance(root.get("usage_summary"), dict):
+            usage_summary = root.get("usage_summary")
+            break
+    if isinstance(usage_summary, dict) and (
+        usage_summary.get("total_amount") is not None
+        or usage_summary.get("consumed_amount") is not None
+    ):
+        total = _as_int(usage_summary.get("total_amount"))
+        consumed = _as_int(usage_summary.get("consumed_amount"))
+        remain = max(0, total - consumed)
+        if not total:
+            tb = _first_number(roots, ("total_balance",))
+            if tb:
+                remain = tb
+                total = tb
+    else:
+        tb = _first_number(roots, ("total_balance",))
+        if not tb:
+            for root in roots:
+                bs = root.get("balance_summary") if isinstance(root, dict) else None
+                if isinstance(bs, list):
+                    tb = sum(_as_int(x.get("total_balance")) for x in bs if isinstance(x, dict))
+                    if tb:
+                        break
+        if tb:
+            remain = tb
+            total = _first_number(roots, ("total", "total_amount", "size",
+                                          "quota", "total_quota", "limit")) or tb
+        else:
+            remain = _first_number(roots, ("remain", "remaining", "balance",
+                                           "total_balance", "credits",
+                                           "credit", "quota_remain"))
+            total = _first_number(roots, ("total", "total_amount", "size",
+                                          "quota", "total_quota", "limit"))
     if not remain and benefits:
         remain = sum(b["remain"] for b in benefits)
     if not total and benefits:

@@ -2459,7 +2459,26 @@ class AccountPool(object):
             self._apply_egress(account)
             view = account.public()
         self.log("OAuth 登录完成（%s）" % account.realm)
+        self._schedule_oauth_usage_refresh(account)
         return dict(view, created=existing is None, updated=existing is not None)
+
+    def _schedule_oauth_usage_refresh(self, account):
+        """OAuth 入池后异步触发一次权益/积分刷新，失败不阻塞入池。"""
+        def worker():
+            try:
+                import trae_tasks
+                trae_tasks.task_usage_refresh(self, accounts=[account],
+                                              trigger="oauth_add")
+            except Exception as exc:
+                self.log("OAuth 入池后权益刷新失败（%s）：%s" % (
+                    getattr(account, "uid", ""), exc))
+        try:
+            t = threading.Thread(target=worker,
+                                 name="trae-oauth-usage-refresh",
+                                 daemon=True)
+            t.start()
+        except Exception as exc:
+            self.log("OAuth 入池后权益刷新线程启动失败：%s" % exc)
 
     def start_login(self, realm=None, platform=None, owner="", redirect_uri=None):
         return self._oauth().start(realm=realm or DEFAULT_REALM, platform=platform,
