@@ -481,8 +481,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             engines = list(ENGINES)
             realms = list(router.REALMS)
             if method in ("PUT", "POST"):
-                if not settings.verify_panel_password((self.headers.get("X-Panel-Token") or "").strip()):
-                    return self._json(401, {"error": "hub panel password required"})
+                token = (self.headers.get("X-Panel-Token") or "").strip()
+                if not self._hub_auth_ok(token):
+                    return self._json(401, {"error": "panel authentication required"})
                 try:
                     body = __import__('json').loads(self._read_body() or '{}')
                 except ValueError:
@@ -1313,18 +1314,27 @@ class PortalHandler(BaseHTTPRequestHandler):
         if scope_engines:
             candidates = [c for c in candidates if str(c[0]).lower() in scope_engines]
         _rule = None
+        _orch_cfg = None
+        _sess_key = orchestrator.session_key(key, body, self.headers)
         # 路由编排（第 200 轮）：用户规则把默认候选链重排/收窄。命中就用规则的
         # 顺序，未命中保持原链；规则里 stop_on_miss 才会 fail-closed。
         try:
-            _cfg = orchestrator.load(list(ENGINES), list(router.REALMS))
+            _orch_cfg = orchestrator.load(list(ENGINES), list(router.REALMS))
             _ready = set()
             for _c in candidates:
                 if router.engine_holds(snapshot, _c[0], _c[1], model):
                     _ready.add(_c)
-            candidates, _rule = orchestrator.reorder(candidates, model, requested, _ready, _cfg)
+            _sticky_hit = orchestrator.get_affinity(_sess_key, model, _orch_cfg.get("policy"))
+            _req_ok = (requested_norm not in router.REALMS) or (_sticky_hit and _sticky_hit[1] == requested_norm)
+            _advance_rr = not (_sticky_hit and _req_ok and _sticky_hit in candidates)
+            candidates, _rule = orchestrator.reorder(
+                candidates, model, requested, _ready, _orch_cfg, advance=_advance_rr)
+            candidates, _used_sticky = orchestrator.apply_affinity(
+                candidates, _sess_key, model, _orch_cfg.get("policy"),
+                requested_realm=requested_norm)
             if _rule:
-                sys.stderr.write("[portal] routing rule=%s model=%s hops=%d\n"
-                                 % (_rule.get("id"), model, len(candidates)))
+                sys.stderr.write("[portal] routing rule=%s model=%s hops=%d sticky=%s\n"
+                                 % (_rule.get("id"), model, len(candidates), _used_sticky))
         except Exception as _exc:
             sys.stderr.write("[portal] routing skipped: %s\n" % (_exc,))
         if scope_engines:
@@ -1393,9 +1403,14 @@ class PortalHandler(BaseHTTPRequestHandler):
                 served_realm = value
                 break
         reported = served_realm or attempts[-1]["realm"] or "auto"
+        if last[0] < 400 and _orch_cfg is not None:
+            orchestrator.record_affinity(
+                _sess_key, model, last_engine, reported, _orch_cfg.get("policy"))
         self._record_route(last_engine, reported, attempts, last[0], model)
         extra = [("X-Hub-Route", "%s:%s" % (last_engine, reported)),
                  ("X-Hub-Route-Attempts", json.dumps(attempts, ensure_ascii=False))]
+        if _sess_key and _orch_cfg is not None and (_orch_cfg.get("policy") or {}).get("session_affinity", True):
+            extra.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
         return self._relay(last[0], last[1], last[2], last_engine,
                            extra_headers=extra)
 
@@ -1617,6 +1632,81 @@ class PortalHandler(BaseHTTPRequestHandler):
         prefer = str((settings.routing() or {}).get("prefer_realm") or "cn").strip().lower()
         return prefer if prefer in router.REALMS else "cn"
 
+    def _handle_direct_orchestrated(self, engine, upstream_path, query, method, body,
+                                    model, requested, orch_cfg, disabled_set):
+        """直连引擎聊天请求命中编排规则时的执行路径。
+
+        语义：保持原直连入口的 disabled/model_not_found 拦截不变；规则命中后按
+        action.chain + max_fallbacks + session_affinity 重排候选并回退，
+        响应头如实写入 X-Hub-Route / X-Hub-Route-Attempts。
+        """
+        presented = self._presented_key()
+        kind, _entry = keys.classify(presented)
+        upstream = {
+            e: (keys.upstream_key(e) or (presented if e == engine else ""))
+            for e in ENGINES
+        }
+        snapshot = router.refresh_snapshot(self.server.ports, upstream,
+                                           self.server.route_snapshot)
+        cfg = settings.routing()
+        mid = str(model or "").strip().lower()
+        all_candidates = router.candidates_for(model, snapshot, cfg, requested)
+        candidates = [
+            c for c in all_candidates
+            if ("%s:%s:%s" % (c[0], c[1], mid)) not in disabled_set
+        ]
+        _ready = set(c for c in candidates if router.engine_holds(snapshot, c[0], c[1], model))
+        _sess_key = orchestrator.session_key(presented or engine, body, self.headers)
+        _req_norm = str(requested or "").strip().lower()
+        _sticky_hit = orchestrator.get_affinity(_sess_key, model, orch_cfg.get("policy"))
+        _req_ok = (_req_norm not in router.REALMS) or (_sticky_hit and _sticky_hit[1] == _req_norm)
+        _advance_rr = not (_sticky_hit and _req_ok and _sticky_hit in candidates)
+        candidates, _rule = orchestrator.reorder(
+            candidates, model, requested, _ready, orch_cfg, advance=_advance_rr)
+        candidates, _used_sticky = orchestrator.apply_affinity(
+            candidates, _sess_key, model, orch_cfg.get("policy"),
+            requested_realm=_req_norm)
+        if not candidates and _rule and _rule["action"]["stop_on_miss"]:
+            return self._json(503, {"error": {"message": "no available route matches the configured rule",
+                                              "code": "route_rule_unavailable", "type": "server_error"}})
+        if not candidates:
+            candidates = [(engine, self._effective_realm_for_engine(engine, query))]
+
+        _params = urllib.parse.parse_qs(query or "", keep_blank_values=True)
+        forwarded = urllib.parse.urlencode(
+            [(k, v) for k, values in _params.items() if k != "realm" for v in values])
+        attempts = []
+        last = None
+        last_engine = engine
+        for cand_eng, cand_realm in candidates:
+            q_extra = forwarded
+            if cand_realm:
+                q_extra = (q_extra + "&" if q_extra else "") + "realm=" + cand_realm
+            uk = keys.upstream_key(cand_eng) if (kind == "merged" or cand_eng != engine) else None
+            status, payload, pairs = self._proxy_once(
+                cand_eng, upstream_path, q_extra, method, body=body,
+                strip_headers={"x-realm"}, upstream_key=uk)
+            attempts.append({"engine": cand_eng, "realm": cand_realm or "", "status": status})
+            last = (status, payload, pairs)
+            last_engine = cand_eng
+            if status not in router.RETRYABLE_STATUS:
+                break
+        served_realm = ""
+        for name, value in (last[2] or []):
+            if name.lower() in ("x-wb-realm", "x-qoder-realm") and value:
+                served_realm = value
+                break
+        reported = served_realm or attempts[-1]["realm"] or "auto"
+        if last[0] < 400:
+            orchestrator.record_affinity(
+                _sess_key, model, last_engine, reported, orch_cfg.get("policy"))
+        self._record_route(last_engine, reported, attempts, last[0], model)
+        extra = [("X-Hub-Route", "%s:%s" % (last_engine, reported)),
+                 ("X-Hub-Route-Attempts", json.dumps(attempts, ensure_ascii=False))]
+        if _sess_key and (orch_cfg.get("policy") or {}).get("session_affinity", True):
+            extra.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
+        return self._relay(last[0], last[1], last[2], last_engine, extra_headers=extra)
+
     def _proxy(self, engine, upstream_path, query, method):
         body = self._read_body() if method in ("POST", "PUT", "PATCH", "DELETE") else b""
         norm_path = upstream_path.lower().strip("/")
@@ -1625,16 +1715,31 @@ class PortalHandler(BaseHTTPRequestHandler):
         is_panel_models = method in ("GET", "HEAD") and norm_path == "models"
 
         disabled_set = settings.disabled_model_set()
-        if is_chat and disabled_set:
-            model = router.extract_model(body)
-            if model:
-                eff_realm = self._effective_realm_for_engine(engine, query)
-                if settings.is_model_disabled(engine, eff_realm, model, disabled=disabled_set):
-                    return self._model_disabled_response(
-                        model,
-                        "model '%s' is disabled on %s:%s" % (model, engine, eff_realm),
-                        disabled_slots=["%s:%s" % (engine, eff_realm)],
-                    )
+        model = router.extract_model(body) if is_chat else ""
+        if is_chat and disabled_set and model:
+            eff_realm = self._effective_realm_for_engine(engine, query)
+            if settings.is_model_disabled(engine, eff_realm, model, disabled=disabled_set):
+                return self._model_disabled_response(
+                    model,
+                    "model '%s' is disabled on %s:%s" % (model, engine, eff_realm),
+                    disabled_slots=["%s:%s" % (engine, eff_realm)],
+                )
+
+        # ★ 直连引擎请求也参与路由编排（仅当存在启用且命中的规则时介入；无规则时行为完全不变）
+        if is_chat and model:
+            try:
+                _orch_cfg = orchestrator.load(list(ENGINES), list(router.REALMS))
+                _enabled_rules = [r for r in (_orch_cfg.get("rules") or []) if r.get("enabled")]
+                if _enabled_rules:
+                    _params = urllib.parse.parse_qs(query or "")
+                    _req_realm = (_params.get("realm") or [None])[0] or self.headers.get("X-Realm")
+                    _matched = orchestrator.match_rule(_enabled_rules, model, _req_realm, engine)
+                    if _matched:
+                        return self._handle_direct_orchestrated(
+                            engine, upstream_path, query, method, body, model,
+                            _req_realm, _orch_cfg, disabled_set)
+            except Exception as _exc:
+                sys.stderr.write("[portal] direct routing skipped: %s\n" % (_exc,))
 
         # 合并 key 只在门户里有效；引擎认的是它自己的 key。转发前换掉，
         # 这样「一把合并 key 调所有」不必再在两个引擎里各登记一遍。

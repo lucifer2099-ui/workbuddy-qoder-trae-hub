@@ -105,4 +105,23 @@ describe('RoutingView', () => {
     await userEvent.selectOptions(screen.getByLabelText('调度策略'), 'round-robin');
     expect(screen.getByText(/有未保存的修改/)).toBeInTheDocument();
   });
+
+  it('页面刷新后（无内存口令）保存仍自动携带 sessionStorage 令牌', async () => {
+    let sentToken = '';
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (String(input).includes('/api/hub/routing') && method === 'POST') {
+        const hdrs = (init?.headers || {}) as Record<string, string>;
+        sentToken = hdrs['X-Panel-Token'] || '';
+        return json({ rules: [], policy: { strategy: 'round-robin', session_affinity: true, max_fallbacks: 2 }, revision: 2 });
+      }
+      return json({ rules: [], policy: { strategy: 'first-available', session_affinity: true, max_fallbacks: 2 }, revision: 1 });
+    }));
+    renderView();
+    await waitFor(() => expect(screen.getByLabelText('调度策略')).toBeInTheDocument());
+    await userEvent.selectOptions(screen.getByLabelText('调度策略'), 'round-robin');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(sentToken).toBe('tk'));
+    expect(screen.getByText('已保存（版本 r2）')).toBeInTheDocument();
+  });
 });

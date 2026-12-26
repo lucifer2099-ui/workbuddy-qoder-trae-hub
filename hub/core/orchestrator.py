@@ -10,6 +10,7 @@
 `stop_on_miss: true`（fail-closed）。
 """
 import fnmatch
+import hashlib
 import json
 import os
 import threading
@@ -26,6 +27,11 @@ DEFAULT_POLICY = {
     "max_fallbacks": 2,
 }
 _RR = {}          # (rule_id, model) -> 上次用的下标，round-robin 用
+
+#: 会话粘性缓存：(session_key, model) -> (engine, realm, ts)
+AFFINITY_TTL_SECONDS = 600.0
+AFFINITY_MAX_ENTRIES = 2048
+_AFFINITY = {}
 
 
 def _path():
@@ -173,6 +179,114 @@ def match_rule(rules, model, realm, engine):
             continue
         return rule
     return None
+
+
+def _prune_affinity_locked(now):
+    expired = [k for k, v in _AFFINITY.items() if now - v[2] >= AFFINITY_TTL_SECONDS]
+    for k in expired:
+        _AFFINITY.pop(k, None)
+    if len(_AFFINITY) >= AFFINITY_MAX_ENTRIES:
+        # 淘汰最旧的一批，控制内存上限
+        oldest = sorted(_AFFINITY.items(), key=lambda kv: kv[1][2])
+        drop_n = len(_AFFINITY) - AFFINITY_MAX_ENTRIES + 1
+        for k, _v in oldest[:drop_n]:
+            _AFFINITY.pop(k, None)
+
+
+def session_key(api_key, body=None, headers=None):
+    """生成稳定的会话粘性键（不存储明文密钥）。
+
+    优先级：显式会话头（X-Session-Id）/ 请求体 user·session_id·conversation_id → 首条消息内容指纹。
+    """
+    key_hash = hashlib.sha1(str(api_key or "").encode("utf-8", "replace")).hexdigest()[:12]
+    hdr_sid = ""
+    if headers:
+        for name, val in (headers.items() if hasattr(headers, "items") else ()):
+            if str(name).lower() == "x-session-id" and str(val or "").strip():
+                hdr_sid = str(val).strip()
+                break
+    doc = None
+    if isinstance(body, (bytes, bytearray)) and body:
+        try:
+            doc = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            doc = None
+    elif isinstance(body, dict):
+        doc = body
+    ident = hdr_sid
+    if not ident and isinstance(doc, dict):
+        for field in ("session_id", "conversation_id", "user"):
+            val = doc.get(field)
+            if isinstance(val, str) and val.strip():
+                ident = field + ":" + val.strip()
+                break
+    if not ident and isinstance(doc, dict):
+        msgs = doc.get("messages")
+        if isinstance(msgs, list) and msgs:
+            try:
+                first_blob = json.dumps(msgs[0], sort_keys=True, ensure_ascii=False)
+            except Exception:
+                first_blob = repr(msgs[0])
+            ident = "m0:" + hashlib.sha1(first_blob.encode("utf-8", "replace")).hexdigest()[:16]
+    if not ident:
+        return ""
+    return key_hash + "|" + hashlib.sha1(ident.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def get_affinity(sess_key, model, policy=None, now=None):
+    """读取尚未过期的粘性槽位 (engine, realm)；无命中或关闭返回 None。"""
+    if not sess_key or not model:
+        return None
+    if policy is not None and not policy.get("session_affinity", True):
+        return None
+    ts = time.time() if now is None else now
+    mk = (sess_key, str(model).strip().lower())
+    with _LOCK:
+        hit = _AFFINITY.get(mk)
+        if not hit:
+            return None
+        if ts - hit[2] >= AFFINITY_TTL_SECONDS:
+            _AFFINITY.pop(mk, None)
+            return None
+        return (hit[0], hit[1])
+
+
+def apply_affinity(candidates, sess_key, model, policy=None, now=None, requested_realm=None):
+    """若粘性槽位仍在当前候选中，将其提到第 1 跳（其余顺序保留作回退）。
+
+    若客户端显式钉了区域（requested_realm 为 cn/intl），只允许复用同一区域的粘性槽位，
+    绝不静默把显式 ?realm=intl 拉回上次的 cn。
+    """
+    if not candidates or len(candidates) <= 1:
+        return candidates, False
+    slot = get_affinity(sess_key, model, policy=policy, now=now)
+    if not slot or slot not in candidates:
+        return candidates, False
+    req = str(requested_realm or "").strip().lower()
+    if req in ("cn", "intl") and slot[1] != req:
+        return candidates, False
+    if candidates[0] == slot:
+        return candidates, True
+    return [slot] + [c for c in candidates if c != slot], True
+
+
+def record_affinity(sess_key, model, engine, realm, policy=None, now=None):
+    """记录成功落点，更新会话粘性（带 TTL 与上限淘汰）。"""
+    if not sess_key or not model or not engine:
+        return
+    if policy is not None and not policy.get("session_affinity", True):
+        return
+    ts = time.time() if now is None else now
+    mk = (sess_key, str(model).strip().lower())
+    with _LOCK:
+        _prune_affinity_locked(ts)
+        _AFFINITY[mk] = (str(engine).strip().lower(), str(realm or "").strip().lower(), ts)
+
+
+def clear_affinity():
+    """清空粘性缓存（测试与排障用）。"""
+    with _LOCK:
+        _AFFINITY.clear()
 
 
 def reorder(candidates, model, realm, available, cfg, advance=True):
