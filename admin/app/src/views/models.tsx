@@ -3,17 +3,29 @@ import { useQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, Brain, Boxes, Eye, RefreshCw, Search, Wrench } from 'lucide-react';
 import { Button, Card, EmptyState, EngineBadge, Input, SkeletonRows, TableWrap, Td, Th, Tr } from '@/components/ui';
-import { useLang } from '@/lib/i18n';
+import { useLang, type Lang } from '@/lib/i18n';
 import {
   ENGINE_LABELS, ENGINES, engineModels, hubHealth, type Engine, type ModelRow, type Realm,
 } from '@/lib/api';
 
 const VIRTUAL_THRESHOLD = 40;
 
+type RateInfo = {
+  value?: number;
+  free: boolean;
+  peak?: number;
+  valley?: number;
+  original?: number;
+  window?: string;
+  badgeZh?: string;
+  badgeEn?: string;
+};
+
 type MergedModel = {
   id: string;
   name: string;
   engines: Engine[];
+  rates: Partial<Record<Engine, RateInfo>>;
   ctx?: number;
   out?: number;
   vision: boolean;
@@ -21,9 +33,138 @@ type MergedModel = {
   reasoning: boolean;
 };
 
+type TFunc = (k: string, vars?: Record<string, string | number>) => string;
+
 function num(v: unknown): number | undefined {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function finiteNum(v: unknown): number | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function parseWbCredits(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : undefined;
+  if (typeof v !== "string") return undefined;
+  const m = v.match(/x?\s*([0-9]+(?:\.[0-9]+)?)/i);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function extractRate(r: ModelRow, eng: Engine): RateInfo | undefined {
+  if (eng === "wb") {
+    const val = parseWbCredits(r.credits);
+    if (val === undefined) return undefined;
+    return { value: val, free: val === 0 };
+  }
+  if (eng === "qd") {
+    const val = finiteNum(r.price_factor);
+    const peak = finiteNum(r.price_factor_peak);
+    const valley = finiteNum(r.price_factor_valley);
+    const original = finiteNum(r.original_price_factor);
+    const isFree = r.is_free === true || val === 0;
+    if (val === undefined && !isFree && peak === undefined && valley === undefined && original === undefined) {
+      return undefined;
+    }
+    const winRaw = typeof r.off_peak_window === "string" && r.off_peak_window.trim()
+      ? r.off_peak_window.trim()
+      : (r.off_peak?.window_start && r.off_peak?.window_end
+        ? `${r.off_peak.window_start}-${r.off_peak.window_end}`
+        : (r.promotion?.window_start && r.promotion?.window_end
+          ? `${r.promotion.window_start}-${r.promotion.window_end}`
+          : undefined));
+    const promoBadge = r.promotion?.badge;
+    const badgeZh = (promoBadge && typeof promoBadge === "object" ? promoBadge.zh : undefined)
+      ?? (typeof r.off_peak?.badge === "string" ? r.off_peak.badge : undefined);
+    const badgeEn = (promoBadge && typeof promoBadge === "object" ? promoBadge.en : undefined)
+      ?? (typeof r.off_peak?.badge_en === "string" ? r.off_peak.badge_en : undefined);
+    return { value: val, free: isFree, peak, valley, original, window: winRaw, badgeZh, badgeEn };
+  }
+  // trae
+  const val = finiteNum(r.consumption_rate);
+  const original = finiteNum(r.original_price_factor);
+  const isFree = r.is_free === true || val === 0;
+  if (val === undefined && !isFree && original === undefined) return undefined;
+  return { value: val, free: isFree, original };
+}
+
+function fmtRateVal(n: number): string {
+  return n.toFixed(2) + "x";
+}
+
+function formatSingleRate(info: RateInfo, lang: Lang, t: TFunc): { label: string; title: string } {
+  const base = info.value ?? info.peak;
+  const hasValleyDiff = info.valley !== undefined && base !== undefined && Math.abs(info.valley - base) > 1e-9;
+  const hasOrigDiff = info.original !== undefined && base !== undefined && Math.abs(info.original - base) > 1e-9;
+
+  let label: string;
+  if (info.free) {
+    label = t("models.rate.free");
+  } else if (base !== undefined) {
+    label = fmtRateVal(base);
+    if (hasValleyDiff) {
+      label += t("models.rate.offPeak", { v: fmtRateVal(info.valley!) });
+    } else if (hasOrigDiff) {
+      label += t("models.rate.original", { v: fmtRateVal(info.original!) });
+    }
+  } else {
+    label = "—";
+  }
+
+  const tipParts: string[] = [];
+  if (info.free) tipParts.push(t("models.rate.free"));
+  if (info.peak !== undefined && (hasValleyDiff || info.free || info.valley !== undefined)) {
+    tipParts.push(t("models.rate.peak", { v: fmtRateVal(info.peak) }));
+  } else if (info.free && info.value !== undefined && info.value > 0) {
+    tipParts.push(fmtRateVal(info.value));
+  }
+  if (info.valley !== undefined && (hasValleyDiff || (info.free && info.peak !== undefined && Math.abs(info.valley - info.peak) > 1e-9))) {
+    tipParts.push(t("models.rate.valley", { v: fmtRateVal(info.valley) }));
+  }
+  if (info.window) {
+    tipParts.push(t("models.rate.window", { w: info.window }));
+  }
+  if (hasOrigDiff || (info.free && info.original !== undefined && info.original > 0)) {
+    tipParts.push(t("models.rate.origTip", { v: fmtRateVal(info.original!) }));
+  }
+  const badge = lang === "en" ? info.badgeEn : info.badgeZh;
+  if (badge) tipParts.push(badge);
+
+  return { label, title: tipParts.join(" · ") };
+}
+
+function buildRateSummary(r: MergedModel, lang: Lang, t: TFunc): { text: string; title: string; isFreeOnly: boolean; hasRate: boolean } {
+  const active = r.engines.filter((e) => r.rates[e] !== undefined);
+  if (active.length === 0) return { text: "—", title: "", isFreeOnly: false, hasRate: false };
+
+  if (r.engines.length === 1) {
+    const info = r.rates[r.engines[0]]!;
+    const f = formatSingleRate(info, lang, t);
+    return { text: f.label, title: f.title, isFreeOnly: info.free, hasRate: true };
+  }
+
+  const parts: string[] = [];
+  const tipParts: string[] = [];
+  for (const e of r.engines) {
+    const info = r.rates[e];
+    if (!info) {
+      parts.push(`${e} —`);
+      continue;
+    }
+    const f = formatSingleRate(info, lang, t);
+    parts.push(`${e} ${f.label}`);
+    tipParts.push(`${e}: ${f.title || f.label}`);
+  }
+  return {
+    text: parts.join(" · "),
+    title: tipParts.join(" | "),
+    isFreeOnly: active.length === r.engines.length && active.every((e) => r.rates[e]?.free),
+    hasRate: true,
+  };
 }
 
 function fmtNum(n?: number): string {
@@ -35,10 +176,12 @@ function fmtNum(n?: number): string {
 function toMerged(rows: ModelRow[], eng: Engine): MergedModel[] {
   return rows.map((r) => {
     const caps = (r.capabilities || {}) as Record<string, boolean>;
+    const rate = extractRate(r, eng);
     return {
       id: String(r.id || ""),
       name: String(r.name || r.id || ""),
       engines: [eng],
+      rates: rate ? { [eng]: rate } : {},
       ctx: num(r.context_length) ?? num(r.context_window),
       out: num(r.max_output_tokens) ?? num(r.max_completion_tokens),
       vision: !!(caps.vision ?? r.supports_vision),
@@ -49,7 +192,7 @@ function toMerged(rows: ModelRow[], eng: Engine): MergedModel[] {
 }
 
 export default function ModelsView() {
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const [scope, setScope] = useState<"all" | Engine>("all");
   const [realm, setRealm] = useState<Realm>("cn");
   const [q, setQ] = useState("");
@@ -85,11 +228,18 @@ export default function ModelsView() {
     const byId = new Map<string, MergedModel>();
     for (const r of models.data?.rows ?? []) {
       const prev = byId.get(r.id);
-      if (!prev) { byId.set(r.id, { ...r, engines: [...r.engines] }); continue; }
+      if (!prev) { byId.set(r.id, { ...r, engines: [...r.engines], rates: { ...r.rates } }); continue; }
       const engines = Array.from(new Set([...prev.engines, ...r.engines]));
+      const rates: Partial<Record<Engine, RateInfo>> = { ...prev.rates };
+      for (const eng of r.engines) {
+        if (r.rates[eng] && !rates[eng]) {
+          rates[eng] = r.rates[eng];
+        }
+      }
       byId.set(r.id, {
         ...prev,
         engines,
+        rates,
         ctx: prev.ctx ?? r.ctx,
         out: prev.out ?? r.out,
         vision: prev.vision || r.vision,
@@ -197,7 +347,7 @@ export default function ModelsView() {
           </div>
         ) : null}
 
-        {models.isPending ? <SkeletonRows rows={8} cols={5} /> : null}
+        {models.isPending ? <SkeletonRows rows={8} cols={6} /> : null}
 
         {models.isError ? (
           <div className="flex flex-col items-start gap-2">
@@ -218,14 +368,32 @@ export default function ModelsView() {
         ) : null}
 
         {!models.isPending && !models.isError && rows.length > 0 ? (
-          <ModelTable rows={rows} t={t} />
+          <ModelTable rows={rows} t={t} lang={lang} />
         ) : null}
       </Card>
     </div>
   );
 }
 
-function ModelTable({ rows, t }: { rows: MergedModel[]; t: (k: string) => string }) {
+function RateText({ r, lang, t, className = "" }: { r: MergedModel; lang: Lang; t: TFunc; className?: string }) {
+  const summary = buildRateSummary(r, lang, t);
+  const colorCls = !summary.hasRate
+    ? "text-fg-mute"
+    : summary.isFreeOnly
+      ? "font-medium text-ok"
+      : "text-fg-dim";
+  return (
+    <span
+      className={`tnum ${colorCls} ${className}`}
+      title={summary.title || undefined}
+      aria-label={summary.title ? `${summary.text} (${summary.title})` : undefined}
+    >
+      {summary.text}
+    </span>
+  );
+}
+
+function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: Lang }) {
   /** 细条用对数刻度：1M 与 4K 差 250 倍，线性刻度会让小值看不见 */
   const maxCtx = Math.max(1, ...rows.map((r) => r.ctx ?? 0));
   const maxOut = Math.max(1, ...rows.map((r) => r.out ?? 0));
@@ -248,24 +416,27 @@ function ModelTable({ rows, t }: { rows: MergedModel[]; t: (k: string) => string
           <Th>{t("models.col.name")}</Th>
           <Th>{t("engine.label")}</Th>
           <Th>{t("models.col.caps")}</Th>
+          <Th className="text-right whitespace-nowrap">{t("models.col.rate")}</Th>
           <Th className="text-right">{t("models.col.ctx")}</Th>
           <Th className="text-right">{t("models.col.out")}</Th>
         </tr></thead>
         <tbody>
-          {rows.map((r) => <Row key={r.id} r={r} maxCtx={maxCtx} maxOut={maxOut} barW={barW} />)}
+          {rows.map((r) => <Row key={r.id} r={r} maxCtx={maxCtx} maxOut={maxOut} barW={barW} lang={lang} />)}
         </tbody>
       </TableWrap>
     );
   }
 
   return (
-    <div className="overflow-hidden rounded-md border border-line">
-      {/* 虚拟滚动分支也要有表头：否则用户不知道那两列数字是什么 */}
+    <div className="overflow-x-auto rounded-md border border-line">
+      <div className="min-w-[820px]">
+      {/* 虚拟滚动分支也要有表头：否则用户不知道各列数字是什么 */}
       <div className="flex items-center gap-3 border-b border-line bg-surface-2 px-3 py-2
                       text-[11px] font-semibold uppercase tracking-wide text-fg-mute">
         <span className="min-w-0 flex-1">{t("models.col.name")}</span>
         <span className="hidden w-28 shrink-0 sm:block">{t("engine.label")}</span>
         <span className="w-14 shrink-0">{t("models.col.caps")}</span>
+        <span className="w-[220px] shrink-0 text-right">{t("models.col.rate")}</span>
         <span className="w-[92px] shrink-0 text-right">{t("models.col.ctx")}</span>
         <span className="w-[92px] shrink-0 text-right">{t("models.col.out")}</span>
       </div>
@@ -276,13 +447,16 @@ function ModelTable({ rows, t }: { rows: MergedModel[]; t: (k: string) => string
           return (
             <div key={r.id}
               style={{ position: "absolute", top: 0, left: 0, right: 0, transform: "translateY(" + item.start + "px)" }}
-              className="flex items-center gap-3 border-b border-line-faint px-3 text-sm tnum">
+              className="flex h-10 items-center gap-3 border-b border-line-faint px-3 text-sm tnum">
               <span className="min-w-0 flex-1 truncate text-fg">{r.name}</span>
               <span className="hidden w-28 shrink-0 gap-1 sm:flex">{r.engines.map((e) => <EngineBadge key={e} engine={e} />)}</span>
               <span className="flex w-14 shrink-0 items-center gap-1">
                 {r.vision ? <Eye size={12} aria-label={t("models.cap.vision")} className="text-accent" /> : null}
                 {r.tools ? <Wrench size={12} aria-label={t("models.cap.tools")} className="text-accent-2" /> : null}
                 {r.reasoning ? <Brain size={12} aria-label={t("models.cap.reasoning")} className="text-accent-3" /> : null}
+              </span>
+              <span className="w-[220px] shrink-0 truncate text-right text-[11px]">
+                <RateText r={r} lang={lang} t={t} />
               </span>
               <span className="flex w-[92px] shrink-0 items-center justify-end gap-1.5">
                 <span className="h-1 w-10 overflow-hidden rounded-full bg-surface-2">
@@ -301,11 +475,12 @@ function ModelTable({ rows, t }: { rows: MergedModel[]; t: (k: string) => string
         })}
       </div>
       </div>
+      </div>
     </div>
   );
 }
 
-function Row({ r, maxCtx, maxOut, barW }: { r: MergedModel; maxCtx: number; maxOut: number; barW: (v: number | undefined, max: number) => string }) {
+function Row({ r, maxCtx, maxOut, barW, lang }: { r: MergedModel; maxCtx: number; maxOut: number; barW: (v: number | undefined, max: number) => string; lang: Lang }) {
   const { t } = useLang();
   return (
     <Tr>
@@ -321,6 +496,9 @@ function Row({ r, maxCtx, maxOut, barW }: { r: MergedModel; maxCtx: number; maxO
           {r.reasoning ? <Brain size={13} aria-label={t("models.cap.reasoning")} className="text-accent-3" /> : null}
           {!r.vision && !r.tools && !r.reasoning ? <span className="text-[11px] text-fg-mute">—</span> : null}
         </span>
+      </Td>
+      <Td className="whitespace-nowrap text-right text-xs">
+        <RateText r={r} lang={lang} t={t} />
       </Td>
       <Td className="text-right">
         <span className="inline-flex w-[92px] items-center justify-end gap-1.5">

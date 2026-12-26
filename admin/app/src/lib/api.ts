@@ -162,12 +162,60 @@ export const engineAccounts = (eng: Engine, realm?: Realm) =>
   get<AccountsPayload>(API + "/" + eng + "/accounts", { query: realm ? { realm } : undefined });
 
 export type ModelsPayload = { object?: string; data?: ModelRow[]; realm?: string };
+export type ModelOffPeak = {
+  active?: boolean;
+  window_start?: string;
+  window_end?: string;
+  timezone?: string;
+  discount_factor?: number;
+  badge?: string;
+  badge_en?: string;
+  description?: string;
+  description_en?: string;
+  link?: string;
+  [k: string]: unknown;
+};
+
+export type ModelPromotion = {
+  active?: boolean;
+  window_start?: string;
+  window_end?: string;
+  timezone?: string;
+  discount_factor?: number;
+  before_promotion_price_factor?: number;
+  badge?: { zh?: string; en?: string; [k: string]: unknown } | string;
+  description?: { zh?: string; en?: string; [k: string]: unknown } | string;
+  [k: string]: unknown;
+};
+
 export type ModelRow = {
   id?: string;
+  name?: string;
   object?: string;
   owned_by?: string;
   context_window?: number;
+  context_length?: number;
   max_output_tokens?: number;
+  max_completion_tokens?: number;
+  capabilities?: Record<string, boolean>;
+  supports_vision?: boolean;
+  supports_tool_calls?: boolean;
+  supports_reasoning?: boolean;
+  /** wb: 积分倍率字符串，形如 "x0.11" / "x0.00" / "x1.33 credits" */
+  credits?: string | number;
+  /** qd: 当前/峰/谷/原倍率与免费标记 */
+  price_factor?: number;
+  price_factor_peak?: number;
+  price_factor_valley?: number;
+  original_price_factor?: number;
+  is_free?: boolean;
+  off_peak?: ModelOffPeak;
+  off_peak_active_now?: boolean;
+  off_peak_window?: string;
+  promotion?: ModelPromotion;
+  /** trae: 信用消费倍率与费用档位 */
+  consumption_rate?: number;
+  fee_model_level?: number;
   [k: string]: unknown;
 };
 

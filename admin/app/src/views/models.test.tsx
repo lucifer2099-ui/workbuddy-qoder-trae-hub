@@ -30,7 +30,10 @@ const MODELS = {
   ],
 };
 
-beforeEach(() => sessionStorage.setItem('hub-panel-token', 'tk'));
+beforeEach(() => {
+  sessionStorage.setItem('hub-panel-token', 'tk');
+  localStorage.removeItem('lang');
+});
 
 describe('ModelsView', () => {
   it('加载中显示骨架', () => {
@@ -78,5 +81,98 @@ describe('ModelsView', () => {
     renderView();
     await waitFor(() => expect(screen.getByText('Alpha 1')).toBeInTheDocument());
     expect(document.querySelectorAll('[role=status]').length).toBeGreaterThan(0);
+  });
+
+  it('倍率列按引擎分别渲染，含峰谷差、原价、免费档、缺失占位与同引擎去重', async () => {
+    localStorage.setItem('lang', 'zh');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/wb/models')) {
+        return json({
+          data: [
+            { id: 'shared-m', name: 'Shared Model', credits: 'x0.11' },
+            { id: 'free-wb', name: 'Free WB', credits: 'x0.00' },
+            { id: 'suffix-wb', name: 'Suffix WB', credits: 'x1.33 credits' },
+          ],
+        });
+      }
+      if (url.includes('/qd/models')) {
+        return json({
+          data: [
+            {
+              id: 'shared-m',
+              name: 'Shared Model',
+              price_factor: 0.5,
+              price_factor_peak: 0.5,
+              price_factor_valley: 0.2,
+              off_peak_window: '22:00-08:00',
+              promotion: { badge: { zh: '错峰 4 折', en: 'Off-Peak 60% off' } },
+            },
+            { id: 'free-qd', name: 'Free QD', is_free: true, price_factor: 0.0, original_price_factor: 0.5 },
+          ],
+        });
+      }
+      if (url.includes('/trae/models')) {
+        return json({
+          data: [
+            { id: 'shared-m', name: 'Shared Model', consumption_rate: 0.8 },
+            { id: 'shared-m', name: 'Shared Model' }, // 同引擎无倍率重复行不得覆盖
+            { id: 'orig-trae', name: 'Orig Trae', consumption_rate: 0.5, original_price_factor: 0.8 },
+            { id: 'no-rate', name: 'No Rate' },
+          ],
+        });
+      }
+      return json({});
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('Shared Model')).toBeInTheDocument());
+
+    const mergedRate = screen.getByText('wb 0.11x · qd 0.50x（谷 0.20x） · trae 0.80x');
+    expect(mergedRate).toBeInTheDocument();
+    expect(mergedRate.getAttribute('title')).toContain('22:00-08:00');
+    expect(screen.getByText('1.33x')).toBeInTheDocument();
+    expect(screen.getByText('0.50x（原 0.80x）')).toBeInTheDocument();
+    expect(screen.getAllByText('免费').length).toBe(2);
+    expect(screen.getByText('积分倍率')).toBeInTheDocument();
+
+    const noRateRow = screen.getByText('No Rate').closest('tr');
+    expect(noRateRow?.textContent).toContain('—');
+  });
+
+  it('英文语言下倍率列使用英文文案', async () => {
+    localStorage.setItem('lang', 'en');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/wb/models')) return json({ data: [{ id: 'm1', name: 'M1', credits: 'x0.00' }] });
+      if (url.includes('/qd/models')) {
+        return json({
+          data: [{ id: 'm1', name: 'M1', price_factor: 0.5, price_factor_peak: 0.5, price_factor_valley: 0.2, off_peak_window: '22:00-08:00' }],
+        });
+      }
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('M1')).toBeInTheDocument());
+    expect(screen.getByText('Credit rate')).toBeInTheDocument();
+    expect(screen.getByText('wb Free · qd 0.50x (off-peak 0.20x)')).toBeInTheDocument();
+  });
+
+  it('虚拟滚动分支（>40 行）同样渲染积分倍率表头与 45 行容器', async () => {
+    localStorage.setItem('lang', 'zh');
+    const many = Array.from({ length: 45 }, (_, i) => ({
+      id: `m-${String(i).padStart(2, '0')}`,
+      name: `Model ${i}`,
+      credits: `x${(i * 0.01).toFixed(2)}`,
+    }));
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/wb/models')) return json({ data: many });
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('积分倍率')).toBeInTheDocument());
+    expect(screen.getByText(/共 45 条/)).toBeInTheDocument();
+    // jsdom 无真实布局宽高，虚拟滚动容器总高度仍应按 45 * 40px = 1800px 计算
+    expect(document.querySelector('[style*="1800px"]')).not.toBeNull();
   });
 });

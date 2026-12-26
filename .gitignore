@@ -36,3 +36,6 @@ _backup_*/
 *.local
 .DS_Store
 Thumbs.db
+ 
+# tsc 增量构建缓存 
+*.tsbuildinfo
