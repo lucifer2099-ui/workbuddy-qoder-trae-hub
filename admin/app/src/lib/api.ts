@@ -161,7 +161,31 @@ export type Account = {
 export const engineAccounts = (eng: Engine, realm?: Realm) =>
   get<AccountsPayload>(API + "/" + eng + "/accounts", { query: realm ? { realm } : undefined });
 
-export type ModelsPayload = { object?: string; data?: ModelRow[]; realm?: string };
+export type WbModelPromotion = {
+  id?: string;
+  kind?: string;
+  enabled?: boolean;
+  active?: boolean;
+  modelIds?: string[];
+  badge?: { label?: string; labelEn?: string; color?: string; [k: string]: unknown };
+  discount?: { factor?: number; discountedCredits?: string; displayMode?: string; [k: string]: unknown } | null;
+  hover?: { textZh?: string; textEn?: string; [k: string]: unknown } | null;
+  schedule?: {
+    timezone?: string;
+    validFrom?: string | null;
+    validUntil?: string | null;
+    daily?: unknown;
+    [k: string]: unknown;
+  };
+  [k: string]: unknown;
+};
+
+export type ModelsPayload = {
+  object?: string;
+  data?: ModelRow[];
+  realm?: string;
+  model_promotions?: WbModelPromotion[];
+};
 export type ModelOffPeak = {
   active?: boolean;
   window_start?: string;
@@ -219,6 +243,8 @@ export type ModelRow = {
   /** 合并层启用状态（默认 true）与所属区 */
   enabled?: boolean;
   realm?: Realm | string;
+  /** 上游不可用/需升级原因（如 qd 返回） */
+  disabled_reason?: string | null;
   [k: string]: unknown;
 };
 

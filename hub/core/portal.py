@@ -1491,6 +1491,95 @@ class PortalHandler(BaseHTTPRequestHandler):
                 break
         self._send(status, payload, ctype or MIME_TYPES[".json"], extra_headers=relay)
 
+    def _load_wb_model_promotions(self, realm):
+        """从 wb catalog 缓存文件读取 modelPromotions（按 mtime 缓存，剔除大体积 SVG icon）。"""
+        rlm = str(realm or "").strip().lower()
+        if rlm not in router.REALMS:
+            return []
+        cat_path = os.path.join(REPO_ROOT, "hub", "engines", "wb", "catalog",
+                                "product-config-%s.json" % rlm)
+        try:
+            mtime = os.path.getmtime(cat_path)
+        except OSError:
+            return []
+        cache = getattr(self.server, "_wb_promo_cache", None)
+        if cache is None:
+            cache = {}
+            self.server._wb_promo_cache = cache
+        hit = cache.get(rlm)
+        if hit and hit[0] == mtime:
+            raw_list = hit[1]
+        else:
+            try:
+                with open(cat_path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                raw_list = (doc.get("data") or {}).get("modelPromotions")
+                if not isinstance(raw_list, list):
+                    raw_list = []
+            except Exception:
+                return []
+            cache[rlm] = (mtime, raw_list)
+
+        from datetime import datetime, timezone
+        now_utc = datetime.now(timezone.utc)
+
+        def _parse_dt(s):
+            if not s or not isinstance(s, str):
+                return None
+            try:
+                txt = s.strip()
+                if txt.endswith("Z"):
+                    txt = txt[:-1] + "+00:00"
+                dt = datetime.fromisoformat(txt)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt
+            except Exception:
+                return None
+
+        out = []
+        for p in raw_list:
+            if not isinstance(p, dict):
+                continue
+            badge_raw = p.get("badge") if isinstance(p.get("badge"), dict) else {}
+            hover_raw = p.get("hover") if isinstance(p.get("hover"), dict) else {}
+            sched_raw = p.get("schedule") if isinstance(p.get("schedule"), dict) else {}
+            enabled = p.get("enabled", True) is not False
+            vf = _parse_dt(sched_raw.get("validFrom"))
+            vu = _parse_dt(sched_raw.get("validUntil"))
+            if vf is not None and vu is not None:
+                active = enabled and (vf <= now_utc < vu)
+            elif vu is not None:
+                active = enabled and (now_utc < vu)
+            elif vf is not None:
+                active = enabled and (vf <= now_utc)
+            else:
+                active = enabled
+            out.append({
+                "id": p.get("id") or "",
+                "kind": p.get("kind") or "",
+                "enabled": enabled,
+                "active": active,
+                "modelIds": [str(m) for m in (p.get("modelIds") or []) if m],
+                "badge": {
+                    "label": str(badge_raw.get("label") or ""),
+                    "labelEn": str(badge_raw.get("labelEn") or ""),
+                    "color": str(badge_raw.get("color") or ""),
+                },
+                "discount": p.get("discount"),
+                "hover": {
+                    "textZh": str(hover_raw.get("textZh") or ""),
+                    "textEn": str(hover_raw.get("textEn") or ""),
+                } if hover_raw else None,
+                "schedule": {
+                    "timezone": str(sched_raw.get("timezone") or "Asia/Shanghai"),
+                    "validFrom": sched_raw.get("validFrom"),
+                    "validUntil": sched_raw.get("validUntil"),
+                    "daily": sched_raw.get("daily"),
+                },
+            })
+        return out
+
     def _effective_realm_for_engine(self, engine, query):
         """解析非合并请求的目标区域：query realm > X-Realm 头 > 引擎 /health realm（缓存60s）> routing.prefer_realm。"""
         params = urllib.parse.parse_qs(query or "")
@@ -1594,6 +1683,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                             else:
                                 annotated.append(item)
                         doc["data"] = annotated
+                        if engine == "wb":
+                            doc["model_promotions"] = self._load_wb_model_promotions(eff_realm)
                     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
                     pairs = [(k, v) for k, v in pairs if k.lower() not in ("content-encoding", "content-length")]
             except Exception:

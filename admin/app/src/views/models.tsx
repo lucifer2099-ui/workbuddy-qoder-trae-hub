@@ -7,7 +7,7 @@ import { useLang, type Lang } from '@/lib/i18n';
 import {
   ENGINE_LABELS, ENGINES, engineModels, hubHealth, hubModelsState,
   hubSetModelEnabled, hubSetModelsEnabledBulk,
-  type Engine, type HubModelsState, type ModelRow, type ModelToggleItem, type Realm,
+  type Engine, type HubModelsState, type ModelRow, type ModelToggleItem, type Realm, type WbModelPromotion,
 } from '@/lib/api';
 
 const VIRTUAL_THRESHOLD = 40;
@@ -15,6 +15,9 @@ const VIRTUAL_THRESHOLD = 40;
 type RateInfo = {
   value?: number;
   free: boolean;
+  freeFrom?: string;
+  freeUntil?: string;
+  freeNoExpiry?: boolean;
   peak?: number;
   valley?: number;
   original?: number;
@@ -29,6 +32,7 @@ type MergedModel = {
   engines: Engine[];
   rates: Partial<Record<Engine, RateInfo>>;
   rowEnabled: Partial<Record<Engine, boolean>>;
+  disabledReasons: Partial<Record<Engine, string>>;
   ctx?: number;
   out?: number;
   vision: boolean;
@@ -62,9 +66,61 @@ function parseWbCredits(v: unknown): number | undefined {
   return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
-function extractRate(r: ModelRow, eng: Engine): RateInfo | undefined {
+function toShanghaiDate(iso?: string | null): string | undefined {
+  if (!iso || typeof iso !== "string") return undefined;
+  const d = new Date(iso.trim());
+  if (!Number.isFinite(d.getTime())) return undefined;
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+  } catch {
+    return undefined;
+  }
+}
+
+function matchActiveFreePromo(
+  modelId: string,
+  promos?: WbModelPromotion[],
+  nowMs: number = Date.now(),
+): WbModelPromotion | undefined {
+  if (!promos || promos.length === 0 || !modelId) return undefined;
+  const idLower = modelId.trim().toLowerCase();
+  for (const p of promos) {
+    if (!p || p.enabled === false) continue;
+    if (String(p.kind || "").toLowerCase() !== "discount") continue;
+    const labelZh = String(p.badge?.label || "");
+    const labelEn = String(p.badge?.labelEn || "");
+    if (!labelZh.includes("限时免费") && !/free/i.test(labelEn)) continue;
+    const ids = p.modelIds || [];
+    if (!ids.some((m) => String(m || "").trim().toLowerCase() === idLower)) continue;
+    const vfRaw = p.schedule?.validFrom;
+    const vuRaw = p.schedule?.validUntil;
+    const vfMs = vfRaw ? Date.parse(String(vfRaw)) : NaN;
+    const vuMs = vuRaw ? Date.parse(String(vuRaw)) : NaN;
+    if (!Number.isFinite(vuMs)) continue;
+    if (Number.isFinite(vfMs) && nowMs < vfMs) continue;
+    if (nowMs >= vuMs) continue;
+    return p;
+  }
+  return undefined;
+}
+
+function extractRate(r: ModelRow, eng: Engine, promos?: WbModelPromotion[]): RateInfo | undefined {
   if (eng === "wb") {
     const val = parseWbCredits(r.credits);
+    const promo = matchActiveFreePromo(String(r.id || ""), promos);
+    if (promo) {
+      return {
+        value: val,
+        free: true,
+        freeFrom: toShanghaiDate(promo.schedule?.validFrom),
+        freeUntil: toShanghaiDate(promo.schedule?.validUntil),
+      };
+    }
     if (val === undefined) return undefined;
     return { value: val, free: val === 0 };
   }
@@ -89,7 +145,17 @@ function extractRate(r: ModelRow, eng: Engine): RateInfo | undefined {
       ?? (typeof r.off_peak?.badge === "string" ? r.off_peak.badge : undefined);
     const badgeEn = (promoBadge && typeof promoBadge === "object" ? promoBadge.en : undefined)
       ?? (typeof r.off_peak?.badge_en === "string" ? r.off_peak.badge_en : undefined);
-    return { value: val, free: isFree, peak, valley, original, window: winRaw, badgeZh, badgeEn };
+    return {
+      value: val,
+      free: isFree,
+      freeNoExpiry: isFree,
+      peak,
+      valley,
+      original,
+      window: winRaw,
+      badgeZh,
+      badgeEn,
+    };
   }
   // trae
   const val = finiteNum(r.consumption_rate);
@@ -110,7 +176,9 @@ function formatSingleRate(info: RateInfo, lang: Lang, t: TFunc): { label: string
 
   let label: string;
   if (info.free) {
-    label = t("models.rate.free");
+    label = info.freeUntil
+      ? t("models.rate.freeUntil", { date: info.freeUntil })
+      : t("models.rate.free");
   } else if (base !== undefined) {
     label = fmtRateVal(base);
     if (hasValleyDiff) {
@@ -123,19 +191,48 @@ function formatSingleRate(info: RateInfo, lang: Lang, t: TFunc): { label: string
   }
 
   const tipParts: string[] = [];
-  if (info.free) tipParts.push(t("models.rate.free"));
-  if (info.peak !== undefined && (hasValleyDiff || info.free || info.valley !== undefined)) {
-    tipParts.push(t("models.rate.peak", { v: fmtRateVal(info.peak) }));
-  } else if (info.free && info.value !== undefined && info.value > 0) {
-    tipParts.push(fmtRateVal(info.value));
+  if (info.free) {
+    if (info.freeUntil) {
+      const range = info.freeFrom
+        ? t("models.rate.freeRange", { from: info.freeFrom, to: info.freeUntil })
+        : t("models.rate.freeUntil", { date: info.freeUntil });
+      const origVal = info.original !== undefined && info.original > 0
+        ? info.original
+        : (info.value !== undefined && info.value > 0 ? info.value : undefined);
+      tipParts.push(origVal !== undefined ? range + t("models.rate.freeOrigSingle", { v: fmtRateVal(origVal) }) : range);
+      return { label, title: tipParts.join(" · ") };
+    }
+    tipParts.push(t("models.rate.freeCurrent"));
+    if (info.freeNoExpiry) {
+      tipParts.push(t("models.rate.freeNoExpiry"));
+    }
+    const hasPeakValley = info.peak !== undefined && info.valley !== undefined && Math.abs(info.valley - info.peak) > 1e-9;
+    if (hasPeakValley) {
+      tipParts.push(t("models.rate.freeOrigPeakValley", { p: fmtRateVal(info.peak!), v: fmtRateVal(info.valley!) }));
+    } else if (info.original !== undefined && info.original > 0) {
+      tipParts.push(t("models.rate.freeOriginal", { v: fmtRateVal(info.original) }));
+    } else if (info.value !== undefined && info.value > 0) {
+      tipParts.push(t("models.rate.freeOriginal", { v: fmtRateVal(info.value) }));
+    } else if (info.peak !== undefined && info.peak > 0) {
+      tipParts.push(t("models.rate.freeOrigPeak", { p: fmtRateVal(info.peak) }));
+    } else if (info.valley !== undefined && info.valley > 0) {
+      tipParts.push(t("models.rate.freeOrigValley", { v: fmtRateVal(info.valley) }));
+    }
+    if (info.window) {
+      tipParts.push(t("models.rate.offPeakWindow", { w: info.window }));
+    }
+    return { label, title: tipParts.join(" · ") };
   }
-  if (info.valley !== undefined && (hasValleyDiff || (info.free && info.peak !== undefined && Math.abs(info.valley - info.peak) > 1e-9))) {
+  if (info.peak !== undefined && (hasValleyDiff || info.valley !== undefined)) {
+    tipParts.push(t("models.rate.peak", { v: fmtRateVal(info.peak) }));
+  }
+  if (info.valley !== undefined && hasValleyDiff) {
     tipParts.push(t("models.rate.valley", { v: fmtRateVal(info.valley) }));
   }
   if (info.window) {
     tipParts.push(t("models.rate.window", { w: info.window }));
   }
-  if (hasOrigDiff || (info.free && info.original !== undefined && info.original > 0)) {
+  if (hasOrigDiff) {
     tipParts.push(t("models.rate.origTip", { v: fmtRateVal(info.original!) }));
   }
   const badge = lang === "en" ? info.badgeEn : info.badgeZh;
@@ -180,16 +277,20 @@ function fmtNum(n?: number): string {
   return String(n);
 }
 
-function toMerged(rows: ModelRow[], eng: Engine): MergedModel[] {
+function toMerged(rows: ModelRow[], eng: Engine, promos?: WbModelPromotion[]): MergedModel[] {
   return rows.map((r) => {
     const caps = (r.capabilities || {}) as Record<string, boolean>;
-    const rate = extractRate(r, eng);
+    const rate = extractRate(r, eng, promos);
+    const reason = typeof r.disabled_reason === "string" && r.disabled_reason.trim()
+      ? r.disabled_reason.trim()
+      : undefined;
     return {
       id: String(r.id || ""),
       name: String(r.name || r.id || ""),
       engines: [eng],
       rates: rate ? { [eng]: rate } : {},
       rowEnabled: { [eng]: r.enabled !== false },
+      disabledReasons: reason ? { [eng]: reason } : {},
       ctx: num(r.context_length) ?? num(r.context_window),
       out: num(r.max_output_tokens) ?? num(r.max_completion_tokens),
       vision: !!(caps.vision ?? r.supports_vision),
@@ -221,7 +322,7 @@ export default function ModelsView() {
       for (const eng of targets) {
         try {
           const data = await engineModels(eng, realm);
-          out.push(...toMerged((data.data || []) as ModelRow[], eng));
+          out.push(...toMerged((data.data || []) as ModelRow[], eng, data.model_promotions));
         } catch { failed.push(eng); }
       }
       return { rows: out, failed };
@@ -333,12 +434,19 @@ export default function ModelsView() {
     for (const r of models.data?.rows ?? []) {
       const prev = byId.get(r.id);
       if (!prev) {
-        byId.set(r.id, { ...r, engines: [...r.engines], rates: { ...r.rates }, rowEnabled: { ...r.rowEnabled } });
+        byId.set(r.id, {
+          ...r,
+          engines: [...r.engines],
+          rates: { ...r.rates },
+          rowEnabled: { ...r.rowEnabled },
+          disabledReasons: { ...r.disabledReasons },
+        });
         continue;
       }
       const engines = Array.from(new Set([...prev.engines, ...r.engines]));
       const rates: Partial<Record<Engine, RateInfo>> = { ...prev.rates };
       const rowEnabled: Partial<Record<Engine, boolean>> = { ...prev.rowEnabled };
+      const disabledReasons: Partial<Record<Engine, string>> = { ...prev.disabledReasons };
       for (const eng of r.engines) {
         if (r.rates[eng] && !rates[eng]) {
           rates[eng] = r.rates[eng];
@@ -346,12 +454,16 @@ export default function ModelsView() {
         if (rowEnabled[eng] === undefined && r.rowEnabled[eng] !== undefined) {
           rowEnabled[eng] = r.rowEnabled[eng];
         }
+        if (r.disabledReasons[eng] && !disabledReasons[eng]) {
+          disabledReasons[eng] = r.disabledReasons[eng];
+        }
       }
       byId.set(r.id, {
         ...prev,
         engines,
         rates,
         rowEnabled,
+        disabledReasons,
         ctx: prev.ctx ?? r.ctx,
         out: prev.out ?? r.out,
         vision: prev.vision || r.vision,
@@ -599,9 +711,19 @@ function SwitchGroup({
         const checked = isSlotEnabled(r, eng);
         const k = modelSlotKey(eng, realm, r.id);
         const disabled = busyAll || pendingKey === k;
+        const reason = r.disabledReasons[eng];
         const tip = `${realmLabel} · ${ENGINE_LABELS[eng]} · ${r.id} (${checked ? t("common.enabled") : t("models.status.disabled")})`;
         return (
           <span key={eng} className="inline-flex items-center gap-1" title={tip}>
+            {reason ? (
+              <span
+                className="rounded border border-line bg-surface-2 px-1.5 py-0.5 text-[10px] leading-none text-fg-mute"
+                title={reason}
+                aria-label={`${t("models.status.needsUpgrade")}: ${reason}`}
+              >
+                {t("models.status.needsUpgrade")}
+              </span>
+            ) : null}
             {showLabel ? (
               <span className={`font-mono text-[10px] ${checked ? "text-fg-mute" : "text-warn line-through"}`}>
                 {eng}
@@ -699,14 +821,14 @@ function ModelTable({
 
   return (
     <div className="overflow-x-auto rounded-md border border-line">
-      <div className="min-w-[1080px]">
+      <div className="min-w-[1110px]">
       {/* 虚拟滚动分支也要有表头：否则用户不知道各列数字是什么 */}
       <div className="flex items-center gap-3 border-b border-line bg-surface-2 px-3 py-2
                       text-[11px] font-semibold uppercase tracking-wide text-fg-mute">
         <span className="min-w-0 flex-1">{t("models.col.name")}</span>
         <span className="hidden w-28 shrink-0 sm:block">{t("engine.label")}</span>
         <span className="w-14 shrink-0">{t("models.col.caps")}</span>
-        <span className="w-[220px] shrink-0 text-right">{t("models.col.rate")}</span>
+        <span className="w-[250px] shrink-0 text-right">{t("models.col.rate")}</span>
         <span className="w-[92px] shrink-0 text-right">{t("models.col.ctx")}</span>
         <span className="w-[92px] shrink-0 text-right">{t("models.col.out")}</span>
         <span className="w-[248px] shrink-0 text-right">{t("models.col.status")}</span>
@@ -733,7 +855,7 @@ function ModelTable({
                 {r.tools ? <Wrench size={12} aria-label={t("models.cap.tools")} className="text-accent-2" /> : null}
                 {r.reasoning ? <Brain size={12} aria-label={t("models.cap.reasoning")} className="text-accent-3" /> : null}
               </span>
-              <span className="w-[220px] shrink-0 truncate text-right text-[11px]">
+              <span className="w-[250px] shrink-0 truncate text-right text-[11px]">
                 <RateText r={r} lang={lang} t={t} />
               </span>
               <span className="flex w-[92px] shrink-0 items-center justify-end gap-1.5">

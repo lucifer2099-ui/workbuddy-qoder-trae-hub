@@ -256,4 +256,114 @@ describe('ModelsView', () => {
     await userEvent.click(sw);
     await waitFor(() => expect(sw).toHaveAttribute('aria-checked', 'true'));
   });
+
+  it('is_free 模型主文本只显示免费，title 标明原价峰谷且不冲突；disabled_reason 显示需升级标签', async () => {
+    localStorage.setItem('lang', 'zh');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: { qd: { accounts_ready: 1 } } });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: [] });
+      if (url.includes('/qd/models')) {
+        return json({
+          data: [
+            {
+              id: 'Qwen3.8-Max',
+              name: 'Qwen3.8-Max',
+              is_free: true,
+              price_factor: 0.5,
+              price_factor_peak: 0.5,
+              price_factor_valley: 0.2,
+              off_peak_window: '22:00-08:00',
+              off_peak: { badge: '错峰 4 折', badge_en: 'Off-Peak 60% off' },
+              disabled_reason: '需要升级或购买千问官方套餐开放',
+              enabled: true,
+            },
+            {
+              id: 'Qwen4-Max',
+              name: 'Qwen4-Max',
+              is_free: false,
+              price_factor: 0.5,
+              price_factor_peak: 0.5,
+              price_factor_valley: 0.2,
+              off_peak_window: '22:00-08:00',
+              enabled: true,
+            },
+          ],
+        });
+      }
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getAllByText('Qwen3.8-Max').length).toBeGreaterThan(0));
+
+    const freeEl = screen.getByText('免费');
+    expect(freeEl).toBeInTheDocument();
+    expect(freeEl.getAttribute('title')).toBe('当前免费 · 官方未公布到期日 · 原价 峰 0.50x / 谷 0.20x · 错峰时段 22:00-08:00');
+    expect(screen.getByText('0.50x（谷 0.20x）')).toBeInTheDocument();
+
+    const upgradeBadge = screen.getByText('需升级');
+    expect(upgradeBadge).toBeInTheDocument();
+    expect(upgradeBadge.getAttribute('title')).toBe('需要升级或购买千问官方套餐开放');
+  });
+
+  it('限免促销区分有效到期日与无促销/已过期免费（不编造或展示过期日期）', async () => {
+    localStorage.setItem('lang', 'zh');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: { wb: { accounts_ready: 1 } } });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: [] });
+      if (url.includes('/wb/models')) {
+        return json({
+          data: [
+            { id: 'hy4.1-flash', name: 'HY4.1-Flash', credits: 'x0.00' },
+            { id: 'hy3', name: 'HY3', credits: 'x0.00' },
+            { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', credits: 'x0.00' },
+          ],
+          model_promotions: [
+            {
+              id: 'hy4-flash-free-trial-202612',
+              kind: 'discount',
+              enabled: true,
+              active: true,
+              modelIds: ['hy4.1-flash'],
+              badge: { label: '限时免费', labelEn: 'Free now' },
+              schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-12-01T00:00:00+08:00', validUntil: '2027-02-01T00:00:00+08:00' },
+            },
+            {
+              id: 'deepseek-v4.1-flash-free-now',
+              kind: 'discount',
+              enabled: true,
+              active: true,
+              modelIds: ['deepseek-v4.1-flash'],
+              badge: { label: '限时免费', labelEn: 'Free now' },
+              schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-12-01T00:00:00+08:00', validUntil: '2027-01-01T00:00:00+08:00' },
+            },
+            {
+              id: 'hy3-expired-free',
+              kind: 'discount',
+              enabled: true,
+              active: false,
+              modelIds: ['hy3'],
+              badge: { label: '限时免费', labelEn: 'Free now' },
+              schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-10-01T00:00:00+08:00', validUntil: '2026-11-01T00:00:00+08:00' },
+            },
+          ],
+        });
+      }
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('HY4.1-Flash')).toBeInTheDocument());
+
+    const hy4 = screen.getByText('限时免费 · 至 2027-02-01');
+    expect(hy4).toBeInTheDocument();
+    expect(hy4.getAttribute('title')).toBe('限时免费 2026-12-01 至 2027-02-01');
+
+    const ds = screen.getByText('限时免费 · 至 2027-01-01');
+    expect(ds).toBeInTheDocument();
+    expect(ds.getAttribute('title')).toBe('限时免费 2026-12-01 至 2027-01-01');
+
+    const hy3Free = screen.getByText('免费');
+    expect(hy3Free).toBeInTheDocument();
+    expect(hy3Free.getAttribute('title')).toBe('当前免费');
+    expect(hy3Free.getAttribute('title')).not.toContain('2026-11-01');
+  });
 });
