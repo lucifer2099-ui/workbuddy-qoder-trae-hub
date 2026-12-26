@@ -15,98 +15,98 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* 暖炭灰：与浅色纸质调同源，避免"性冷淡灰" */
-  --canvas: oklch(17.6% 0.008 75);
-  --surface: oklch(21.2% 0.009 75);
-  --surface-2: oklch(25.2% 0.011 75);
-  --overlay: oklch(28.4% 0.012 75);
+  /* CPA v8.1.37 Management Center 暗色基调：深炭底 + 冷静雾蓝主色 + 清晰层次边框 */
+  --canvas: #151412;
+  --surface: #16171b;
+  --surface-2: #1f2025;
+  --overlay: #1f2026;
 
-  --fg: oklch(94% 0.006 80);
-  --fg-dim: oklch(76% 0.008 80);
-  --fg-mute: oklch(62% 0.01 80);
-  --fg-invert: oklch(18% 0.01 75);
+  --fg: #eeeef2;
+  --fg-dim: #adaeb8;
+  --fg-mute: #858794;
+  --fg-invert: #151412;
 
-  --line-faint: oklch(27.5% 0.009 75);
-  --line: oklch(33% 0.011 75);
-  --line-strong: oklch(44% 0.013 75);
+  --line-faint: #2a2b32;
+  --line: #383a44;
+  --line-strong: #4a4d59;
 
-  /* 赭红 #a14427 在暗底提亮；橄榄绿与雾紫作次级强调 */
-  --accent: oklch(64% 0.135 38);
-  --accent-2: oklch(64% 0.09 140);
-  --accent-3: oklch(66% 0.07 312);
-  --accent-fg: oklch(99% 0.004 80);
-  --accent-soft: oklch(64% 0.135 38 / 0.16);
-  --accent-2-soft: oklch(64% 0.09 140 / 0.16);
-  --accent-3-soft: oklch(66% 0.07 312 / 0.16);
+  /* CPA primary-color #5fa8de（solid #1d5f8f），保留三家引擎识别色 */
+  --accent: #5fa8de;
+  --accent-2: #3fb67f;
+  --accent-3: #8b82d6;
+  --accent-fg: #0b1926;
+  --accent-soft: color-mix(in srgb, #5fa8de 16%, transparent);
+  --accent-2-soft: color-mix(in srgb, #3fb67f 16%, transparent);
+  --accent-3-soft: color-mix(in srgb, #8b82d6 16%, transparent);
 
   /* 三家引擎的识别色（暗色下统一提亮，保证小尺寸图形也认得出来） */
   --brand-wb: oklch(66% 0.13 250);
   --brand-qd: oklch(70% 0.11 190);
   --brand-trae: oklch(72% 0.14 45);
 
-  --ok: oklch(72% 0.1 145);
-  --ok-soft: oklch(72% 0.1 145 / 0.15);
-  --warn: oklch(78% 0.12 75);
-  --warn-soft: oklch(78% 0.12 75 / 0.15);
-  --err: oklch(70% 0.15 30);
-  --err-soft: oklch(70% 0.15 30 / 0.15);
-  --info: oklch(72% 0.07 240);
-  --info-soft: oklch(72% 0.07 240 / 0.15);
+  --ok: #3fb67f;
+  --ok-soft: #3fb67f24;
+  --warn: #eda93a;
+  --warn-soft: #eda93a24;
+  --err: #ee6a58;
+  --err-soft: #ee6a5824;
+  --info: #5fa8de;
+  --info-soft: color-mix(in srgb, #5fa8de 16%, transparent);
 
-  --danger-bg: oklch(54% 0.16 30);
-  --danger-fg: oklch(99% 0.004 80);
-  --danger-bg-hover: oklch(58% 0.16 30);
+  --danger-bg: #ee6a58;
+  --danger-fg: #151412;
+  --danger-bg-hover: #f28273;
 
-  --shadow-1: 0 1px 1px oklch(0% 0 0 / 0.3);
-  --shadow-2: 0 10px 28px -14px oklch(0% 0 0 / 0.72), 0 2px 6px -3px oklch(0% 0 0 / 0.5);
-  --shadow-3: 0 28px 64px -24px oklch(0% 0 0 / 0.86), 0 10px 22px -12px oklch(0% 0 0 / 0.6);
+  --shadow-1: 0 1px 3px 0 #00000059;
+  --shadow-2: 0 10px 20px -4px #0006;
+  --shadow-3: 0 14px 32px #00000080;
 }
 
 [data-theme="light"] {
   color-scheme: light;
 
-  /* 纸质暖调（取自 wb 看板：#efebe0 / #ffffff / #a14427） */
-  --canvas: oklch(93.8% 0.012 85);
-  --surface: oklch(100% 0 0);
-  --surface-2: oklch(91.8% 0.014 85);
-  --overlay: oklch(100% 0 0);
+  /* CPA v8.1.37 Management Center 浅色纸质暖调：#efece5 / #fbfaf6 / #0e3f66 */
+  --canvas: #efece5;
+  --surface: #fbfaf6;
+  --surface-2: #e9e6de;
+  --overlay: #ffffff;
 
-  --fg: oklch(24% 0.008 80);
-  --fg-dim: oklch(46% 0.01 80);
-  --fg-mute: oklch(58% 0.012 80);
-  --fg-invert: oklch(99% 0.004 80);
+  --fg: #16161a;
+  --fg-dim: #4d4c52;
+  --fg-mute: #6a6970;
+  --fg-invert: #fbfaf6;
 
-  --line-faint: oklch(89.5% 0.014 85);
-  --line: oklch(85% 0.016 85);
-  --line-strong: oklch(79% 0.018 85);
+  --line-faint: #e0dcd2;
+  --line: #cdc8bc;
+  --line-strong: #bdb7aa;
 
-  --accent: oklch(47% 0.14 35);
-  --accent-2: oklch(47% 0.09 140);
-  --accent-3: oklch(48% 0.06 312);
-  --accent-fg: oklch(100% 0 0);
-  --accent-soft: oklch(47% 0.14 35 / 0.1);
-  --accent-2-soft: oklch(47% 0.09 140 / 0.1);
-  --accent-3-soft: oklch(48% 0.06 312 / 0.1);
+  --accent: #0e3f66;
+  --accent-2: #1b7d52;
+  --accent-3: #5b50a6;
+  --accent-fg: #ffffff;
+  --accent-soft: color-mix(in srgb, #0e3f66 10%, transparent);
+  --accent-2-soft: #1b7d521a;
+  --accent-3-soft: color-mix(in srgb, #5b50a6 10%, transparent);
 
   --brand-wb: oklch(55% 0.14 250);
   --brand-qd: oklch(56% 0.11 190);
   --brand-trae: oklch(60% 0.15 45);
-  --ok: oklch(47% 0.09 140);
-  --ok-soft: oklch(47% 0.09 140 / 0.12);
-  --warn: oklch(53% 0.11 70);
-  --warn-soft: oklch(53% 0.11 70 / 0.14);
-  --err: oklch(50% 0.15 30);
-  --err-soft: oklch(50% 0.15 30 / 0.1);
-  --info: oklch(46% 0.08 240);
-  --info-soft: oklch(46% 0.08 240 / 0.1);
+  --ok: #1b7d52;
+  --ok-soft: #1b7d521a;
+  --warn: #b45309;
+  --warn-soft: #b453091a;
+  --err: #c43a2c;
+  --err-soft: #c43a2c14;
+  --info: #0e3f66;
+  --info-soft: color-mix(in srgb, #0e3f66 10%, transparent);
 
-  --danger-bg: oklch(50% 0.15 30);
-  --danger-fg: oklch(100% 0 0);
-  --danger-bg-hover: oklch(46% 0.15 30);
+  --danger-bg: #c43a2c;
+  --danger-fg: #ffffff;
+  --danger-bg-hover: #9e2e22;
 
-  --shadow-1: 0 1px 2px oklch(30% 0.02 80 / 0.06);
-  --shadow-2: 0 8px 24px -12px oklch(30% 0.02 80 / 0.18), 0 2px 6px -3px oklch(30% 0.02 80 / 0.08);
-  --shadow-3: 0 24px 56px -20px oklch(30% 0.02 80 / 0.24), 0 8px 18px -10px oklch(30% 0.02 80 / 0.1);
+  --shadow-1: 0 1px 2px 0 #16161a0d;
+  --shadow-2: 0 10px 20px -4px #16161a1a;
+  --shadow-3: 0 12px 28px #16161a1f;
 }
 
 :root {
