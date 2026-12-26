@@ -229,6 +229,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         "/api/hub/accounts", "/api/hub/route-stats", "/api/hub/logs",
         "/api/hub/usage", "/api/hub/rewards", "/api/hub/scheduler",
         "/api/hub/timeseries", "/api/hub/account-health",
+        "/api/hub/models/state",
         "/css/", "/js/", "/fonts/", "/img/",
     )
 
@@ -418,7 +419,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                 #   /settings/save 存合并层配置 · /try 就地试打（真的往自己的 /api/v1 发一条）
                 allowed_post = (HUB_PREFIX + "/settings/save", HUB_PREFIX + "/try",
                                 HUB_PREFIX + "/routing",
-                                HUB_PREFIX + "/routing/preview")
+                                HUB_PREFIX + "/routing/preview",
+                                HUB_PREFIX + "/models/set")
                 # 路由编排是用户可编辑配置：PUT /api/hub/routing 整表保存（乐观锁）。
                 allowed_put = (HUB_PREFIX + "/routing",)
                 if not ((method == "POST" and path in allowed_post)
@@ -538,6 +540,13 @@ class PortalHandler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": models,
                                     "counts": by_engine, "total": len(models)},
                               head_only=head_only)
+        if rest == "models/state":
+            return self._json(200, {
+                "ok": True,
+                "disabled_models": settings.disabled_models(),
+            }, head_only=head_only)
+        if rest == "models/set":
+            return self._handle_hub_models_set()
         if rest == "frame-check":
             # 授权页能否被面板内嵌？跨域 iframe 只有对方允许才画得出来
             # （X-Frame-Options / CSP frame-ancestors）。这里用 HEAD 先问一次，
@@ -622,6 +631,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 "routing": settings.routing(),
                 "merged_keys": settings.merged_keys(masked=True),
                 "panel_password_default": settings.panel_password_default(),
+                "disabled_models": settings.disabled_models(),
             }, head_only=head_only)
         return self._json(404, {
             "error": "no such hub endpoint: /api/hub/%s" % rest,
@@ -959,6 +969,84 @@ class PortalHandler(BaseHTTPRequestHandler):
             "all_time": agg(rows),
         }
 
+    def _hub_auth_ok(self, token):
+        """校验融合层管理写操作：接受面板口令，或任意已配置引擎认可的活会话令牌。"""
+        token = str(token or "").strip()
+        if not token:
+            return False
+        if settings.verify_panel_password(token):
+            return True
+        ports = self.server.ports or {}
+        order = [self.server.default_engine] + [e for e in ENGINES if e != self.server.default_engine]
+        for eng in order:
+            port = ports.get(eng)
+            if not port:
+                continue
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+            try:
+                conn.request("GET", "/settings", headers={"X-Panel-Token": token})
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status == 200:
+                    return True
+            except Exception:
+                continue
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return False
+
+    def _model_disabled_response(self, model, message=None, disabled_slots=None):
+        err = {
+            "message": message or ("model %r is disabled" % str(model)),
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+        }
+        if disabled_slots:
+            err["disabled_slots"] = list(disabled_slots)
+        return self._json(404, {"error": err})
+
+    def _handle_hub_models_set(self):
+        """POST /api/hub/models/set —— 合并层模型个性化启用/禁用（不影响引擎账号池）。
+
+        载荷三选一：
+          1) 单个：{engine, realm, model, enabled}
+          2) 批量：{items: [{engine, realm, model}, ...], enabled}
+          3) 整表：{disabled_models: ["engine:realm:model_id", ...]}
+        """
+        token = (self.headers.get("X-Panel-Token") or "").strip()
+        if not self._hub_auth_ok(token):
+            return self._json(401, {"error": "panel authentication required"})
+        payload = self._read_body()
+        try:
+            doc = json.loads(payload.decode("utf-8", "replace")) if payload else {}
+        except Exception:
+            return self._json(400, {"error": "invalid JSON body"})
+        if not isinstance(doc, dict):
+            return self._json(400, {"error": "body must be an object"})
+        try:
+            if "disabled_models" in doc:
+                updated_list = settings.set_disabled_models(doc.get("disabled_models"))
+                return self._json(200, {"ok": True, "disabled_models": updated_list,
+                                        "count": len(updated_list)})
+            if "enabled" not in doc or not isinstance(doc.get("enabled"), bool):
+                return self._json(400, {"error": "enabled (boolean) is required"})
+            enabled = doc["enabled"]
+            if "items" in doc:
+                items = doc.get("items")
+                updated_list = settings.set_models_enabled_bulk(items, enabled)
+                return self._json(200, {"ok": True, "disabled_models": updated_list,
+                                        "updated": len(items), "count": len(updated_list)})
+            updated_list = settings.set_model_enabled(
+                doc.get("engine"), doc.get("realm"),
+                doc.get("model") or doc.get("id"), enabled)
+            return self._json(200, {"ok": True, "disabled_models": updated_list,
+                                    "updated": 1, "count": len(updated_list)})
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+
     def _handle_hub_settings_save(self):
         """POST /api/hub/settings/save —— 合并密钥 + 路由偏好 + hub 面板口令。
 
@@ -985,6 +1073,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             if "merged_keys" in doc:
                 reply["merged_keys_saved"] = len(
                     settings.set_merged_keys(doc.get("merged_keys")))
+            if "disabled_models" in doc:
+                reply["disabled_models"] = settings.set_disabled_models(
+                    doc.get("disabled_models"))
             if "panel_password" in doc:
                 pw = doc.get("panel_password") or {}
                 current = str(pw.get("current") or "")
@@ -1167,18 +1258,58 @@ class PortalHandler(BaseHTTPRequestHandler):
         upstream = {e: (keys.upstream_key(e) or key) for e in ENGINES}
         snapshot = router.refresh_snapshot(self.server.ports, upstream,
                                            self.server.route_snapshot)
+        disabled_set = settings.disabled_model_set()
         if lower_path(rest) in ("v1/models", "models"):
-            data = router.merged_model_list(snapshot)
+            data = router.merged_model_list(snapshot, disabled=disabled_set)
             counts = {}
             for engine, realms in (snapshot.models or {}).items():
-                counts[engine] = sum(len(ids) for ids in (realms or {}).values())
+                total_eng = 0
+                for rlm, ids in (realms or {}).items():
+                    total_eng += sum(
+                        1 for mid in ids
+                        if ("%s:%s:%s" % (engine, rlm, mid)) not in disabled_set
+                    )
+                counts[engine] = total_eng
             return self._json(200, {"object": "list", "data": data,
                                     "merged": True, "counts": counts,
                                     "route": cfg})
         # 客户端显式钉的区（?realm= 或 X-Realm 头）：尊重它 —— 作为本次首选区，
         # 但另一区仍留在链尾兜底（「显式优先，不把路走死」）。
         requested = (params.get("realm") or [None])[0] or self.headers.get("X-Realm")
-        candidates = router.candidates_for(model, snapshot, cfg, requested)
+        requested_norm = str(requested or "").strip().lower()
+        mid = str(model or "").strip().lower()
+        all_candidates = router.candidates_for(model, snapshot, cfg, requested)
+        candidates = [
+            c for c in all_candidates
+            if ("%s:%s:%s" % (c[0], c[1], mid)) not in disabled_set
+        ]
+        # 禁用检查必须在 fallback 到 default_engine 之前拦截，绝不静默改路由
+        if mid and all_candidates and not candidates:
+            slots = ["%s:%s" % (e, r) for e, r in all_candidates]
+            return self._model_disabled_response(
+                model,
+                "model '%s' is disabled (%s)" % (model, ", ".join(slots)),
+                disabled_slots=slots,
+            )
+        if mid and requested_norm in router.REALMS:
+            req_holders = [c for c in all_candidates if c[1] == requested_norm]
+            if req_holders and not any(c[1] == requested_norm for c in candidates):
+                slots = ["%s:%s" % (e, r) for e, r in req_holders]
+                return self._model_disabled_response(
+                    model,
+                    "model '%s' is disabled in realm '%s' (%s)"
+                    % (model, requested_norm, ", ".join(slots)),
+                    disabled_slots=slots,
+                )
+        if mid and not all_candidates and disabled_set:
+            check_realm = requested_norm if requested_norm in router.REALMS else str(cfg.get("prefer_realm") or "cn").strip().lower()
+            default_key = settings.model_key(self.server.default_engine, check_realm, mid)
+            if default_key and default_key in disabled_set:
+                return self._model_disabled_response(
+                    model,
+                    "model '%s' is disabled on %s:%s" % (model, self.server.default_engine, check_realm),
+                    disabled_slots=["%s:%s" % (self.server.default_engine, check_realm)],
+                )
         if scope_engines:
             candidates = [c for c in candidates if str(c[0]).lower() in scope_engines]
         _rule = None
@@ -1360,8 +1491,62 @@ class PortalHandler(BaseHTTPRequestHandler):
                 break
         self._send(status, payload, ctype or MIME_TYPES[".json"], extra_headers=relay)
 
+    def _effective_realm_for_engine(self, engine, query):
+        """解析非合并请求的目标区域：query realm > X-Realm 头 > 引擎 /health realm（缓存60s）> routing.prefer_realm。"""
+        params = urllib.parse.parse_qs(query or "")
+        raw = (params.get("realm") or [None])[0] or self.headers.get("X-Realm")
+        rlm = str(raw or "").strip().lower()
+        if rlm in router.REALMS:
+            return rlm
+        port = self.server.ports.get(engine)
+        cache = getattr(self.server, "_engine_realm_cache", None)
+        if cache is None:
+            cache = {}
+            self.server._engine_realm_cache = cache
+        now = time.time()
+        hit = cache.get((engine, port))
+        if hit and now - hit[1] < 60.0 and hit[0] in router.REALMS:
+            return hit[0]
+        if port:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+            try:
+                conn.request("GET", "/health")
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    doc = json.loads(resp.read().decode("utf-8", "replace"))
+                    erlm = str((doc or {}).get("realm") or "").strip().lower()
+                    if erlm in router.REALMS:
+                        cache[(engine, port)] = (erlm, now)
+                        return erlm
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        prefer = str((settings.routing() or {}).get("prefer_realm") or "cn").strip().lower()
+        return prefer if prefer in router.REALMS else "cn"
+
     def _proxy(self, engine, upstream_path, query, method):
         body = self._read_body() if method in ("POST", "PUT", "PATCH", "DELETE") else b""
+        norm_path = upstream_path.lower().strip("/")
+        is_chat = method == "POST" and norm_path in router.CHAT_PATHS
+        is_v1_models = method in ("GET", "HEAD") and norm_path == "v1/models"
+        is_panel_models = method in ("GET", "HEAD") and norm_path == "models"
+
+        disabled_set = settings.disabled_model_set()
+        if is_chat and disabled_set:
+            model = router.extract_model(body)
+            if model:
+                eff_realm = self._effective_realm_for_engine(engine, query)
+                if settings.is_model_disabled(engine, eff_realm, model, disabled=disabled_set):
+                    return self._model_disabled_response(
+                        model,
+                        "model '%s' is disabled on %s:%s" % (model, engine, eff_realm),
+                        disabled_slots=["%s:%s" % (engine, eff_realm)],
+                    )
+
         # 合并 key 只在门户里有效；引擎认的是它自己的 key。转发前换掉，
         # 这样「一把合并 key 调所有」不必再在两个引擎里各登记一遍。
         kind, _entry = keys.classify(self._presented_key())
@@ -1372,8 +1557,48 @@ class PortalHandler(BaseHTTPRequestHandler):
         if method == "POST" and b'"stream"' in body and b'true' in body:
             if self._proxy_stream(engine, upstream_path, query, method, body, upstream):
                 return
+        strip = {"accept-encoding"} if (is_v1_models or is_panel_models) else None
         status, payload, pairs = self._proxy_once(
-            engine, upstream_path, query, method, body=body, upstream_key=upstream)
+            engine, upstream_path, query, method, body=body,
+            strip_headers=strip, upstream_key=upstream)
+
+        if status == 200 and (is_v1_models or is_panel_models):
+            try:
+                doc = json.loads(payload.decode("utf-8", "replace"))
+                if isinstance(doc, dict) and isinstance(doc.get("data"), list):
+                    eff_realm = self._effective_realm_for_engine(engine, query)
+                    for name, value in (pairs or []):
+                        if name.lower() in ("x-wb-realm", "x-qoder-realm") and str(value).strip().lower() in router.REALMS:
+                            eff_realm = str(value).strip().lower()
+                            break
+                    doc_realm = str(doc.get("realm") or "").strip().lower()
+                    if doc_realm in router.REALMS:
+                        eff_realm = doc_realm
+                    if is_v1_models:
+                        if disabled_set:
+                            doc["data"] = [
+                                item for item in doc["data"]
+                                if not (isinstance(item, dict) and settings.is_model_disabled(
+                                    engine, eff_realm, item.get("id"), disabled=disabled_set))
+                            ]
+                    else:
+                        # 面板 /api/<engine>/models 保留全部模型并标注 enabled，便于重新启用
+                        annotated = []
+                        for item in doc["data"]:
+                            if isinstance(item, dict):
+                                row = dict(item)
+                                row["enabled"] = not settings.is_model_disabled(
+                                    engine, eff_realm, row.get("id"), disabled=disabled_set)
+                                row.setdefault("realm", eff_realm)
+                                annotated.append(row)
+                            else:
+                                annotated.append(item)
+                        doc["data"] = annotated
+                    payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+                    pairs = [(k, v) for k, v in pairs if k.lower() not in ("content-encoding", "content-length")]
+            except Exception:
+                pass
+
         self._relay(status, payload, pairs, engine)
 
     def _proxy_stream(self, engine, upstream_path, query, method, body, upstream_key,

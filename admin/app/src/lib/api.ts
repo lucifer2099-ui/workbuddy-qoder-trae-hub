@@ -216,11 +216,48 @@ export type ModelRow = {
   /** trae: 信用消费倍率与费用档位 */
   consumption_rate?: number;
   fee_model_level?: number;
+  /** 合并层启用状态（默认 true）与所属区 */
+  enabled?: boolean;
+  realm?: Realm | string;
   [k: string]: unknown;
 };
 
 export const engineModels = (eng: Engine, realm?: Realm) =>
   get<ModelsPayload>(API + "/" + eng + "/models", { query: realm ? { realm } : undefined });
+
+export type ModelToggleItem = {
+  engine: Engine;
+  realm: Realm;
+  model: string;
+};
+
+export type HubModelsState = {
+  ok?: boolean;
+  disabled_models?: string[];
+};
+
+export type HubModelsSetResponse = {
+  ok?: boolean;
+  disabled_models?: string[];
+  updated?: number;
+  count?: number;
+};
+
+export const hubModelsState = () => get<HubModelsState>(API + "/hub/models/state");
+
+export const hubSetModelEnabled = (item: ModelToggleItem, enabled: boolean) =>
+  post<HubModelsSetResponse>(
+    API + "/hub/models/set",
+    { engine: item.engine, realm: item.realm, model: item.model, enabled },
+    { token: getPanelPassword() || undefined, dedupe: false },
+  );
+
+export const hubSetModelsEnabledBulk = (items: ModelToggleItem[], enabled: boolean) =>
+  post<HubModelsSetResponse>(
+    API + "/hub/models/set",
+    { items, enabled },
+    { token: getPanelPassword() || undefined, dedupe: false },
+  );
 
 export type LogsPayload = { total?: number; logs?: LogRow[]; max_id?: number };
 export type LogRow = { at?: string | number; level?: string; tag?: string; msg?: string; [k: string]: unknown };

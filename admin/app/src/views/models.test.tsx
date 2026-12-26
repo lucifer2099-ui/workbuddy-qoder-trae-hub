@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ToastProvider } from '@/components/ui';
 import { LangProvider } from '@/lib/i18n';
 import ModelsView from './models';
 
@@ -10,7 +11,9 @@ function renderView() {
   return render(
     <QueryClientProvider client={qc}>
       <LangProvider>
-        <ModelsView />
+        <ToastProvider>
+          <ModelsView />
+        </ToastProvider>
       </LangProvider>
     </QueryClientProvider>,
   );
@@ -19,8 +22,8 @@ function renderView() {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function mockFetch(handler: (url: string) => Response) {
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => handler(String(input))));
+function mockFetch(handler: (url: string, init?: RequestInit) => Response) {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => handler(String(input), init)));
 }
 
 const MODELS = {
@@ -167,12 +170,90 @@ describe('ModelsView', () => {
     mockFetch((url) => {
       if (url.includes('/health')) return json({ ok: true, engines: {} });
       if (url.includes('/wb/models')) return json({ data: many });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: ['wb:cn:m-00'] });
       return json({ data: [] });
     });
     renderView();
     await waitFor(() => expect(screen.getByText('积分倍率')).toBeInTheDocument());
+    expect(screen.getByText('启用状态')).toBeInTheDocument();
     expect(screen.getByText(/共 45 条/)).toBeInTheDocument();
+    expect(screen.getByText('已禁用 1')).toBeInTheDocument();
     // jsdom 无真实布局宽高，虚拟滚动容器总高度仍应按 45 * 40px = 1800px 计算
     expect(document.querySelector('[style*="1800px"]')).not.toBeNull();
+  });
+
+  it('默认全部启用，按引擎独立开关互不干扰并更新已禁用计数', async () => {
+    localStorage.setItem('lang', 'zh');
+    let disabled: string[] = [];
+    const calls: unknown[] = [];
+    mockFetch((url, init) => {
+      if (url.includes('/health')) return json({ ok: true, engines: { wb: { accounts_ready: 1 }, qd: { accounts_ready: 1 } } });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: disabled });
+      if (url.includes('/hub/models/set')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { engine?: string; realm?: string; model?: string; enabled?: boolean };
+        calls.push(body);
+        const k = `${body.engine}:${body.realm}:${body.model}`;
+        disabled = body.enabled ? disabled.filter((x) => x !== k) : Array.from(new Set([...disabled, k]));
+        return json({ ok: true, disabled_models: disabled });
+      }
+      if (url.includes('/wb/models')) return json({ data: [{ id: 'shared-1', name: 'Shared 1' }] });
+      if (url.includes('/qd/models')) return json({ data: [{ id: 'shared-1', name: 'Shared 1' }] });
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('Shared 1')).toBeInTheDocument());
+    expect(screen.getByText('已禁用 0')).toBeInTheDocument();
+
+    const wbSwitch = screen.getByRole('switch', { name: /国内.*WorkBuddy.*shared-1/ });
+    const qdSwitch = screen.getByRole('switch', { name: /国内.*Qoder.*shared-1/ });
+    expect(wbSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(qdSwitch).toHaveAttribute('aria-checked', 'true');
+
+    await userEvent.click(wbSwitch);
+    await waitFor(() => expect(wbSwitch).toHaveAttribute('aria-checked', 'false'));
+    expect(qdSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText('已禁用 1')).toBeInTheDocument();
+    expect(calls[0]).toMatchObject({ engine: 'wb', realm: 'cn', model: 'shared-1', enabled: false });
+  });
+
+  it('批量「全部禁用」与「全部启用」按钮工作正常', async () => {
+    localStorage.setItem('lang', 'zh');
+    let disabled: string[] = [];
+    mockFetch((url, init) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: disabled });
+      if (url.includes('/hub/models/set')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { items?: { engine: string; realm: string; model: string }[]; enabled?: boolean };
+        const keys = (body.items || []).map((it) => `${it.engine}:${it.realm}:${it.model}`);
+        disabled = body.enabled ? disabled.filter((x) => !keys.includes(x)) : Array.from(new Set([...disabled, ...keys]));
+        return json({ ok: true, disabled_models: disabled });
+      }
+      if (url.includes('/wb/models')) return json({ data: [{ id: 'm-a', name: 'Model A' }, { id: 'm-b', name: 'Model B' }] });
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('Model A')).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole('button', { name: '全部禁用' }));
+    await waitFor(() => expect(screen.getByText('已禁用 2')).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole('button', { name: '全部启用' }));
+    await waitFor(() => expect(screen.getByText('已禁用 0')).toBeInTheDocument());
+  });
+
+  it('开关保存失败时回滚状态', async () => {
+    localStorage.setItem('lang', 'zh');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: [] });
+      if (url.includes('/hub/models/set')) return json({ error: 'denied' }, 500);
+      if (url.includes('/wb/models')) return json({ data: [{ id: 'm-x', name: 'Model X' }] });
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('Model X')).toBeInTheDocument());
+    const sw = screen.getByRole('switch', { name: /WorkBuddy.*m-x/ });
+    await userEvent.click(sw);
+    await waitFor(() => expect(sw).toHaveAttribute('aria-checked', 'true'));
   });
 });

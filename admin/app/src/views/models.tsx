@@ -1,11 +1,13 @@
 import { useMemo, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, Brain, Boxes, Eye, RefreshCw, Search, Wrench } from 'lucide-react';
-import { Button, Card, EmptyState, EngineBadge, Input, SkeletonRows, TableWrap, Td, Th, Tr } from '@/components/ui';
+import { Button, Card, EmptyState, EngineBadge, Input, SkeletonRows, Switch, TableWrap, Td, Th, Tr, useToast } from '@/components/ui';
 import { useLang, type Lang } from '@/lib/i18n';
 import {
-  ENGINE_LABELS, ENGINES, engineModels, hubHealth, type Engine, type ModelRow, type Realm,
+  ENGINE_LABELS, ENGINES, engineModels, hubHealth, hubModelsState,
+  hubSetModelEnabled, hubSetModelsEnabledBulk,
+  type Engine, type HubModelsState, type ModelRow, type ModelToggleItem, type Realm,
 } from '@/lib/api';
 
 const VIRTUAL_THRESHOLD = 40;
@@ -26,12 +28,17 @@ type MergedModel = {
   name: string;
   engines: Engine[];
   rates: Partial<Record<Engine, RateInfo>>;
+  rowEnabled: Partial<Record<Engine, boolean>>;
   ctx?: number;
   out?: number;
   vision: boolean;
   tools: boolean;
   reasoning: boolean;
 };
+
+function modelSlotKey(eng: Engine, realm: Realm, id: string): string {
+  return `${eng}:${realm}:${id.trim().toLowerCase()}`;
+}
 
 type TFunc = (k: string, vars?: Record<string, string | number>) => string;
 
@@ -182,6 +189,7 @@ function toMerged(rows: ModelRow[], eng: Engine): MergedModel[] {
       name: String(r.name || r.id || ""),
       engines: [eng],
       rates: rate ? { [eng]: rate } : {},
+      rowEnabled: { [eng]: r.enabled !== false },
       ctx: num(r.context_length) ?? num(r.context_window),
       out: num(r.max_output_tokens) ?? num(r.max_completion_tokens),
       vision: !!(caps.vision ?? r.supports_vision),
@@ -193,9 +201,12 @@ function toMerged(rows: ModelRow[], eng: Engine): MergedModel[] {
 
 export default function ModelsView() {
   const { t, lang } = useLang();
+  const toast = useToast();
+  const qc = useQueryClient();
   const [scope, setScope] = useState<"all" | Engine>("all");
   const [realm, setRealm] = useState<Realm>("cn");
   const [q, setQ] = useState("");
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
   const [caps, setCaps] = useState<{ vision: boolean; tools: boolean; reasoning: boolean }>({
     vision: false, tools: false, reasoning: false,
   });
@@ -219,6 +230,99 @@ export default function ModelsView() {
 
   const health = useQuery({ queryKey: ["hub-health"], queryFn: hubHealth });
 
+  const modelsState = useQuery({
+    queryKey: ["hub-models-state"],
+    queryFn: hubModelsState,
+  });
+
+  const hasAuthoritativeState = Array.isArray(modelsState.data?.disabled_models);
+  const disabledSet = useMemo(() => {
+    const raw = modelsState.data?.disabled_models ?? [];
+    return new Set(raw.map((k) => String(k).trim().toLowerCase()));
+  }, [modelsState.data]);
+
+  const isSlotEnabled = (r: MergedModel, eng: Engine): boolean => {
+    if (hasAuthoritativeState) {
+      return !disabledSet.has(modelSlotKey(eng, realm, r.id));
+    }
+    return r.rowEnabled[eng] !== false;
+  };
+
+  const realmLabel = t(realm === "cn" ? "realm.cn.short" : "realm.intl.short");
+
+  const toggleOne = useMutation({
+    mutationFn: ({ eng, id, enabled }: { eng: Engine; id: string; enabled: boolean }) =>
+      hubSetModelEnabled({ engine: eng, realm, model: id }, enabled),
+    onMutate: async ({ eng, id, enabled }) => {
+      const k = modelSlotKey(eng, realm, id);
+      setPendingKey(k);
+      await qc.cancelQueries({ queryKey: ["hub-models-state"] });
+      const prev = qc.getQueryData<HubModelsState>(["hub-models-state"]);
+      const nextSet = new Set((prev?.disabled_models ?? []).map((s) => s.toLowerCase()));
+      if (enabled) nextSet.delete(k);
+      else nextSet.add(k);
+      qc.setQueryData<HubModelsState>(["hub-models-state"], {
+        ok: true,
+        disabled_models: Array.from(nextSet).sort(),
+      });
+      return { prev };
+    },
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev !== undefined) qc.setQueryData(["hub-models-state"], ctx.prev);
+      toast.push("err", t("common.saveFailed", { detail: (err as Error)?.message || "" }));
+    },
+    onSuccess: (res, { eng, id, enabled }) => {
+      if (Array.isArray(res?.disabled_models)) {
+        qc.setQueryData<HubModelsState>(["hub-models-state"], {
+          ok: true,
+          disabled_models: res.disabled_models,
+        });
+      }
+      toast.push(
+        "ok",
+        t(enabled ? "models.switch.enabled" : "models.switch.disabled", {
+          realm: realmLabel,
+          engine: ENGINE_LABELS[eng],
+          model: id,
+        }),
+      );
+    },
+    onSettled: () => setPendingKey(null),
+  });
+
+  const bulkToggle = useMutation({
+    mutationFn: ({ items, enabled }: { items: ModelToggleItem[]; enabled: boolean }) =>
+      hubSetModelsEnabledBulk(items, enabled),
+    onMutate: async ({ items, enabled }) => {
+      await qc.cancelQueries({ queryKey: ["hub-models-state"] });
+      const prev = qc.getQueryData<HubModelsState>(["hub-models-state"]);
+      const nextSet = new Set((prev?.disabled_models ?? []).map((s) => s.toLowerCase()));
+      for (const it of items) {
+        const k = modelSlotKey(it.engine, it.realm, it.model);
+        if (enabled) nextSet.delete(k);
+        else nextSet.add(k);
+      }
+      qc.setQueryData<HubModelsState>(["hub-models-state"], {
+        ok: true,
+        disabled_models: Array.from(nextSet).sort(),
+      });
+      return { prev };
+    },
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev !== undefined) qc.setQueryData(["hub-models-state"], ctx.prev);
+      toast.push("err", t("common.saveFailed", { detail: (err as Error)?.message || "" }));
+    },
+    onSuccess: (res, { items, enabled }) => {
+      if (Array.isArray(res?.disabled_models)) {
+        qc.setQueryData<HubModelsState>(["hub-models-state"], {
+          ok: true,
+          disabled_models: res.disabled_models,
+        });
+      }
+      toast.push("ok", t(enabled ? "models.bulk.enabledAll" : "models.bulk.disabledAll", { n: items.length }));
+    },
+  });
+
   const readyEngines = useMemo(() => {
     const engines = health.data?.engines ?? {};
     return new Set(ENGINES.filter((e) => (Number(engines[e]?.accounts_ready) || 0) > 0));
@@ -228,18 +332,26 @@ export default function ModelsView() {
     const byId = new Map<string, MergedModel>();
     for (const r of models.data?.rows ?? []) {
       const prev = byId.get(r.id);
-      if (!prev) { byId.set(r.id, { ...r, engines: [...r.engines], rates: { ...r.rates } }); continue; }
+      if (!prev) {
+        byId.set(r.id, { ...r, engines: [...r.engines], rates: { ...r.rates }, rowEnabled: { ...r.rowEnabled } });
+        continue;
+      }
       const engines = Array.from(new Set([...prev.engines, ...r.engines]));
       const rates: Partial<Record<Engine, RateInfo>> = { ...prev.rates };
+      const rowEnabled: Partial<Record<Engine, boolean>> = { ...prev.rowEnabled };
       for (const eng of r.engines) {
         if (r.rates[eng] && !rates[eng]) {
           rates[eng] = r.rates[eng];
+        }
+        if (rowEnabled[eng] === undefined && r.rowEnabled[eng] !== undefined) {
+          rowEnabled[eng] = r.rowEnabled[eng];
         }
       }
       byId.set(r.id, {
         ...prev,
         engines,
         rates,
+        rowEnabled,
         ctx: prev.ctx ?? r.ctx,
         out: prev.out ?? r.out,
         vision: prev.vision || r.vision,
@@ -261,11 +373,38 @@ export default function ModelsView() {
     });
   }, [merged, q, caps]);
 
-  const callable = rows.filter((r) => r.engines.some((e) => readyEngines.has(e))).length;
+  const visibleItems = useMemo<ModelToggleItem[]>(() => {
+    const seen = new Set<string>();
+    const out: ModelToggleItem[] = [];
+    for (const r of rows) {
+      for (const eng of r.engines) {
+        const k = modelSlotKey(eng, realm, r.id);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push({ engine: eng, realm, model: r.id });
+      }
+    }
+    return out;
+  }, [rows, realm]);
+
+  const disabledInView = useMemo(() => {
+    let n = 0;
+    for (const r of rows) {
+      for (const eng of r.engines) {
+        if (!isSlotEnabled(r, eng)) n += 1;
+      }
+    }
+    return n;
+  }, [rows, disabledSet, hasAuthoritativeState, realm]);
+
+  const disabledTotal = hasAuthoritativeState ? disabledSet.size : disabledInView;
+
+  const callable = rows.filter((r) => r.engines.some((e) => readyEngines.has(e) && isSlotEnabled(r, e))).length;
   /** 用于把上下文/输出画成相对细条（对数刻度，否则 1M 与 4K 差 250 倍没法同屏看） */
   const failed = models.data?.failed ?? [];
 
   const toggleCap = (key: keyof typeof caps) => setCaps((c) => ({ ...c, [key]: !c[key] }));
+  const busyAll = bulkToggle.isPending;
 
   return (
     <div className="flex flex-col gap-4">
@@ -273,10 +412,30 @@ export default function ModelsView() {
         title={t("models.title")}
         subtitle={t("models.desc")}
         actions={(
-          <Button size="sm" variant="secondary" icon={<RefreshCw size={14} />} loading={models.isFetching}
-            onClick={() => void models.refetch()}>
-            {t("common.refresh")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={visibleItems.length === 0 || busyAll || disabledInView === 0}
+              loading={busyAll && bulkToggle.variables?.enabled === true}
+              onClick={() => bulkToggle.mutate({ items: visibleItems, enabled: true })}
+            >
+              {t("models.bulk.enableAll")}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={visibleItems.length === 0 || busyAll || disabledInView === visibleItems.length}
+              loading={busyAll && bulkToggle.variables?.enabled === false}
+              onClick={() => bulkToggle.mutate({ items: visibleItems, enabled: false })}
+            >
+              {t("models.bulk.disableAll")}
+            </Button>
+            <Button size="sm" variant="secondary" icon={<RefreshCw size={14} />} loading={models.isFetching || modelsState.isFetching}
+              onClick={() => { void models.refetch(); void modelsState.refetch(); }}>
+              {t("common.refresh")}
+            </Button>
+          </div>
         )}
       >
         <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -335,9 +494,17 @@ export default function ModelsView() {
         </div>
 
         <p className="mb-2 text-xs text-fg-mute tnum">
+          {realmLabel}
+          <span className="mx-1">·</span>
           {t("common.count", { n: rows.length })}
           <span className="mx-1">·</span>
           {t("models.callable", { c: callable })}
+          <span className="mx-1">·</span>
+          <span className={disabledInView > 0 ? "font-medium text-warn" : undefined}>
+            {disabledTotal > disabledInView
+              ? t("models.disabledTotal", { d: disabledInView, total: disabledTotal })
+              : t("models.disabledCount", { d: disabledInView })}
+          </span>
         </p>
 
         {failed.length ? (
@@ -347,7 +514,7 @@ export default function ModelsView() {
           </div>
         ) : null}
 
-        {models.isPending ? <SkeletonRows rows={8} cols={6} /> : null}
+        {models.isPending ? <SkeletonRows rows={8} cols={7} /> : null}
 
         {models.isError ? (
           <div className="flex flex-col items-start gap-2">
@@ -368,7 +535,18 @@ export default function ModelsView() {
         ) : null}
 
         {!models.isPending && !models.isError && rows.length > 0 ? (
-          <ModelTable rows={rows} t={t} lang={lang} />
+          <ModelTable
+            rows={rows}
+            t={t}
+            lang={lang}
+            realm={realm}
+            realmLabel={realmLabel}
+            showEngineTag={scope === "all"}
+            isSlotEnabled={isSlotEnabled}
+            pendingKey={pendingKey}
+            busyAll={busyAll}
+            onToggle={(eng, id, enabled) => toggleOne.mutate({ eng, id, enabled })}
+          />
         ) : null}
       </Card>
     </div>
@@ -393,7 +571,82 @@ function RateText({ r, lang, t, className = "" }: { r: MergedModel; lang: Lang; 
   );
 }
 
-function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: Lang }) {
+function SwitchGroup({
+  r,
+  realm,
+  realmLabel,
+  showEngineTag,
+  isSlotEnabled,
+  pendingKey,
+  busyAll,
+  onToggle,
+  t,
+}: {
+  r: MergedModel;
+  realm: Realm;
+  realmLabel: string;
+  showEngineTag: boolean;
+  isSlotEnabled: (r: MergedModel, eng: Engine) => boolean;
+  pendingKey: string | null;
+  busyAll: boolean;
+  onToggle: (eng: Engine, id: string, enabled: boolean) => void;
+  t: TFunc;
+}) {
+  const showLabel = showEngineTag || r.engines.length > 1;
+  return (
+    <span className="inline-flex flex-wrap items-center justify-end gap-2">
+      {r.engines.map((eng) => {
+        const checked = isSlotEnabled(r, eng);
+        const k = modelSlotKey(eng, realm, r.id);
+        const disabled = busyAll || pendingKey === k;
+        const tip = `${realmLabel} · ${ENGINE_LABELS[eng]} · ${r.id} (${checked ? t("common.enabled") : t("models.status.disabled")})`;
+        return (
+          <span key={eng} className="inline-flex items-center gap-1" title={tip}>
+            {showLabel ? (
+              <span className={`font-mono text-[10px] ${checked ? "text-fg-mute" : "text-warn line-through"}`}>
+                {eng}
+              </span>
+            ) : null}
+            <Switch
+              checked={checked}
+              disabled={disabled}
+              label={t("models.switch.label", {
+                realm: realmLabel,
+                engine: ENGINE_LABELS[eng],
+                model: r.id,
+              })}
+              onCheckedChange={(next) => onToggle(eng, r.id, next)}
+            />
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function ModelTable({
+  rows,
+  t,
+  lang,
+  realm,
+  realmLabel,
+  showEngineTag,
+  isSlotEnabled,
+  pendingKey,
+  busyAll,
+  onToggle,
+}: {
+  rows: MergedModel[];
+  t: TFunc;
+  lang: Lang;
+  realm: Realm;
+  realmLabel: string;
+  showEngineTag: boolean;
+  isSlotEnabled: (r: MergedModel, eng: Engine) => boolean;
+  pendingKey: string | null;
+  busyAll: boolean;
+  onToggle: (eng: Engine, id: string, enabled: boolean) => void;
+}) {
   /** 细条用对数刻度：1M 与 4K 差 250 倍，线性刻度会让小值看不见 */
   const maxCtx = Math.max(1, ...rows.map((r) => r.ctx ?? 0));
   const maxOut = Math.max(1, ...rows.map((r) => r.out ?? 0));
@@ -419,9 +672,26 @@ function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: La
           <Th className="text-right whitespace-nowrap">{t("models.col.rate")}</Th>
           <Th className="text-right">{t("models.col.ctx")}</Th>
           <Th className="text-right">{t("models.col.out")}</Th>
+          <Th className="text-right whitespace-nowrap">{t("models.col.status")}</Th>
         </tr></thead>
         <tbody>
-          {rows.map((r) => <Row key={r.id} r={r} maxCtx={maxCtx} maxOut={maxOut} barW={barW} lang={lang} />)}
+          {rows.map((r) => (
+            <Row
+              key={r.id}
+              r={r}
+              maxCtx={maxCtx}
+              maxOut={maxOut}
+              barW={barW}
+              lang={lang}
+              realm={realm}
+              realmLabel={realmLabel}
+              showEngineTag={showEngineTag}
+              isSlotEnabled={isSlotEnabled}
+              pendingKey={pendingKey}
+              busyAll={busyAll}
+              onToggle={onToggle}
+            />
+          ))}
         </tbody>
       </TableWrap>
     );
@@ -429,7 +699,7 @@ function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: La
 
   return (
     <div className="overflow-x-auto rounded-md border border-line">
-      <div className="min-w-[820px]">
+      <div className="min-w-[1080px]">
       {/* 虚拟滚动分支也要有表头：否则用户不知道各列数字是什么 */}
       <div className="flex items-center gap-3 border-b border-line bg-surface-2 px-3 py-2
                       text-[11px] font-semibold uppercase tracking-wide text-fg-mute">
@@ -439,17 +709,25 @@ function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: La
         <span className="w-[220px] shrink-0 text-right">{t("models.col.rate")}</span>
         <span className="w-[92px] shrink-0 text-right">{t("models.col.ctx")}</span>
         <span className="w-[92px] shrink-0 text-right">{t("models.col.out")}</span>
+        <span className="w-[248px] shrink-0 text-right">{t("models.col.status")}</span>
       </div>
       <div ref={ref} className="max-h-[520px] overflow-auto">
       <div style={{ height: v.getTotalSize(), position: "relative" }}>
         {v.getVirtualItems().map((item) => {
           const r = rows[item.index];
+          const allDisabled = r.engines.every((e) => !isSlotEnabled(r, e));
           return (
             <div key={r.id}
               style={{ position: "absolute", top: 0, left: 0, right: 0, transform: "translateY(" + item.start + "px)" }}
-              className="flex h-10 items-center gap-3 border-b border-line-faint px-3 text-sm tnum">
+              className={`flex h-10 items-center gap-3 border-b border-line-faint px-3 text-sm tnum ${allDisabled ? "opacity-60" : ""}`}>
               <span className="min-w-0 flex-1 truncate text-fg">{r.name}</span>
-              <span className="hidden w-28 shrink-0 gap-1 sm:flex">{r.engines.map((e) => <EngineBadge key={e} engine={e} />)}</span>
+              <span className="hidden w-28 shrink-0 gap-1 sm:flex">
+                {r.engines.map((e) => (
+                  <span key={e} className={isSlotEnabled(r, e) ? undefined : "opacity-45"}>
+                    <EngineBadge engine={e} />
+                  </span>
+                ))}
+              </span>
               <span className="flex w-14 shrink-0 items-center gap-1">
                 {r.vision ? <Eye size={12} aria-label={t("models.cap.vision")} className="text-accent" /> : null}
                 {r.tools ? <Wrench size={12} aria-label={t("models.cap.tools")} className="text-accent-2" /> : null}
@@ -470,6 +748,19 @@ function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: La
                 </span>
                 <span className="w-10 text-right text-[11px] tnum text-fg-mute">{fmtNum(r.out)}</span>
               </span>
+              <span className="flex w-[248px] shrink-0 items-center justify-end">
+                <SwitchGroup
+                  r={r}
+                  realm={realm}
+                  realmLabel={realmLabel}
+                  showEngineTag={showEngineTag}
+                  isSlotEnabled={isSlotEnabled}
+                  pendingKey={pendingKey}
+                  busyAll={busyAll}
+                  onToggle={onToggle}
+                  t={t}
+                />
+              </span>
             </div>
           );
         })}
@@ -480,15 +771,50 @@ function ModelTable({ rows, t, lang }: { rows: MergedModel[]; t: TFunc; lang: La
   );
 }
 
-function Row({ r, maxCtx, maxOut, barW, lang }: { r: MergedModel; maxCtx: number; maxOut: number; barW: (v: number | undefined, max: number) => string; lang: Lang }) {
+function Row({
+  r,
+  maxCtx,
+  maxOut,
+  barW,
+  lang,
+  realm,
+  realmLabel,
+  showEngineTag,
+  isSlotEnabled,
+  pendingKey,
+  busyAll,
+  onToggle,
+}: {
+  r: MergedModel;
+  maxCtx: number;
+  maxOut: number;
+  barW: (v: number | undefined, max: number) => string;
+  lang: Lang;
+  realm: Realm;
+  realmLabel: string;
+  showEngineTag: boolean;
+  isSlotEnabled: (r: MergedModel, eng: Engine) => boolean;
+  pendingKey: string | null;
+  busyAll: boolean;
+  onToggle: (eng: Engine, id: string, enabled: boolean) => void;
+}) {
   const { t } = useLang();
+  const allDisabled = r.engines.every((e) => !isSlotEnabled(r, e));
   return (
-    <Tr>
+    <Tr className={allDisabled ? "opacity-60" : undefined}>
       <Td className="max-w-[260px]">
         <span className="block truncate text-fg">{r.name}</span>
         <span className="block truncate font-mono text-[11px] text-fg-mute">{r.id}</span>
       </Td>
-      <Td><span className="flex flex-wrap gap-1">{r.engines.map((e) => <EngineBadge key={e} engine={e} />)}</span></Td>
+      <Td>
+        <span className="flex flex-wrap gap-1">
+          {r.engines.map((e) => (
+            <span key={e} className={isSlotEnabled(r, e) ? undefined : "opacity-45"}>
+              <EngineBadge engine={e} />
+            </span>
+          ))}
+        </span>
+      </Td>
       <Td>
         <span className="flex items-center gap-1.5 text-fg-mute">
           {r.vision ? <Eye size={13} aria-label={t("models.cap.vision")} className="text-accent" /> : null}
@@ -515,6 +841,19 @@ function Row({ r, maxCtx, maxOut, barW, lang }: { r: MergedModel; maxCtx: number
           </span>
           <span className="w-10 text-right tnum text-fg-dim">{fmtNum(r.out)}</span>
         </span>
+      </Td>
+      <Td className="whitespace-nowrap text-right">
+        <SwitchGroup
+          r={r}
+          realm={realm}
+          realmLabel={realmLabel}
+          showEngineTag={showEngineTag}
+          isSlotEnabled={isSlotEnabled}
+          pendingKey={pendingKey}
+          busyAll={busyAll}
+          onToggle={onToggle}
+          t={t}
+        />
       </Td>
     </Tr>
   );

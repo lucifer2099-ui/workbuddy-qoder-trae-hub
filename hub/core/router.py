@@ -130,16 +130,18 @@ def engine_holds(snapshot, engine, realm, model):
     return model in ((snapshot.models.get(engine) or {}).get(realm) or set())
 
 
-def candidates_for(model, snapshot, config, requested=None):
+def candidates_for(model, snapshot, config, requested=None, disabled=None):
     """(engine, realm) 候选序列。config 是 hub/core/settings.py routing() 的形状。
 
     requested：客户端**显式钉**的区域（?realm= / X-Realm）。钉了就把它当本次首选区，
     另一区仍然留在链尾兜底 —— 「显式优先，但不把路走死」。没钉就用 config 的
     prefer_realm。
+    disabled：可选的禁用键集合 {'engine:realm:model_id', ...}，命中的组合会被排除。
     """
     model = str(model or "").strip().lower()
     if not model:
         return []
+    disabled_set = frozenset(str(k).strip().lower() for k in (disabled or ()))
     engine_prefer = str((config or {}).get("engine_prefer") or "auto").strip().lower()
     if engine_prefer not in ("wb", "qd", "auto"):
         engine_prefer = "auto"
@@ -153,7 +155,11 @@ def candidates_for(model, snapshot, config, requested=None):
     realms = [first] + [r for r in REALMS if r != first]
     out = []
     for realm in realms:
-        holders = [e for e in ENGINES if engine_holds(snapshot, e, realm, model)]
+        holders = [
+            e for e in ENGINES
+            if engine_holds(snapshot, e, realm, model)
+            and ("%s:%s:%s" % (e, realm, model)) not in disabled_set
+        ]
         if engine_prefer == "auto":
             holders.sort(key=lambda e: (-(snapshot.ready.get(e) or 0),
                                         0 if e == "wb" else 1))
@@ -164,12 +170,19 @@ def candidates_for(model, snapshot, config, requested=None):
     return out
 
 
-def merged_model_list(snapshot):
-    """合并 /v1/models：同名模型合一条，带 engines（含区域）与 realm 并集。"""
+def merged_model_list(snapshot, disabled=None):
+    """合并 /v1/models：同名模型合一条，带 engines（含区域）与 realm 并集。
+
+    disabled：可选的禁用键集合 {'engine:realm:model_id', ...}；某模型在某引擎某区
+    被禁用时只移除该槽位，全部槽位都被禁用则整个模型不再出现。
+    """
+    disabled_set = frozenset(str(k).strip().lower() for k in (disabled or ()))
     by_id = {}
     for engine in ENGINES:
         for realm in REALMS:
             for mid in sorted((snapshot.models.get(engine) or {}).get(realm) or set()):
+                if ("%s:%s:%s" % (engine, realm, mid)) in disabled_set:
+                    continue
                 entry = by_id.setdefault(mid, {
                     "id": mid, "object": "model", "owned_by": "hub",
                     "engines": {}, "realm": [],

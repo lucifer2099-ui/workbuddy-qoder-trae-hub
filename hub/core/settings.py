@@ -22,14 +22,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PATH = os.path.join(os.path.dirname(HERE), "settings.json")
 _lock = threading.RLock()
 
+try:
+    if __package__ in (None, ""):
+        from hub import ENGINES as HUB_ENGINES
+    else:
+        from .. import ENGINES as HUB_ENGINES
+except Exception:  # noqa: BLE001
+    HUB_ENGINES = ("wb", "qd", "trae")
+
 REALMS = ("cn", "intl")
-ENGINES = ("wb", "qd")
+ENGINES = HUB_ENGINES
 
 DEFAULTS = {
     "panel_password_default": True,
     "panel_password_hash": None,
     "merged_keys": [],
     "routing": {"enabled": True, "prefer_realm": "cn", "engine_prefer": "auto"},
+    "disabled_models": [],
 }
 
 
@@ -232,3 +241,107 @@ def set_routing(patch):
     data["routing"] = stored
     save(data)
     return stored
+
+
+# ------------------------------------------------------------------ 模型启停
+def model_key(engine, realm, model_id):
+    """规范化为 '<engine>:<realm>:<model_id>'；参数非法返回 None。"""
+    eng = str(engine or "").strip().lower()
+    rlm = str(realm or "").strip().lower()
+    mid = str(model_id or "").strip().lower()
+    if eng not in ENGINES or rlm not in REALMS or not mid:
+        return None
+    return "%s:%s:%s" % (eng, rlm, mid)
+
+
+def _parse_model_key(raw):
+    text = str(raw or "").strip().lower()
+    parts = text.split(":", 2)
+    if len(parts) != 3:
+        raise ValueError("disabled model key must be 'engine:realm:model_id', got %r" % (raw,))
+    key = model_key(parts[0], parts[1], parts[2])
+    if not key:
+        raise ValueError("invalid disabled model key %r" % (raw,))
+    return key
+
+
+def disabled_models():
+    """返回合并层当前禁用的模型键列表（已规范化并排序）。"""
+    raw = load().get("disabled_models")
+    if not isinstance(raw, list):
+        return []
+    out = set()
+    for item in raw:
+        try:
+            out.add(_parse_model_key(item))
+        except ValueError:
+            continue
+    return sorted(out)
+
+
+def disabled_model_set():
+    return frozenset(disabled_models())
+
+
+def is_model_disabled(engine, realm, model_id, disabled=None):
+    """判定某个 (engine, realm, model_id) 是否在合并层被禁用。"""
+    key = model_key(engine, realm, model_id)
+    if not key:
+        return False
+    pool = disabled_model_set() if disabled is None else disabled
+    return key in pool
+
+
+def set_disabled_models(items):
+    """整体替换 disabled_models 列表（严格校验每项格式）。"""
+    if not isinstance(items, list):
+        raise ValueError("disabled_models must be a list")
+    cleaned = sorted({_parse_model_key(x) for x in items})
+    with _lock:
+        data = load()
+        data["disabled_models"] = cleaned
+        save(data)
+    return cleaned
+
+
+def set_model_enabled(engine, realm, model_id, enabled):
+    """启用或禁用单个 (engine, realm, model_id)，返回最新禁用列表。"""
+    key = model_key(engine, realm, model_id)
+    if not key:
+        raise ValueError("invalid engine/realm/model: %r/%r/%r" % (engine, realm, model_id))
+    with _lock:
+        data = load()
+        current = set(disabled_models())
+        if enabled:
+            current.discard(key)
+        else:
+            current.add(key)
+        cleaned = sorted(current)
+        data["disabled_models"] = cleaned
+        save(data)
+    return cleaned
+
+
+def set_models_enabled_bulk(items, enabled):
+    """批量启用或禁用一批 {engine, realm, model}，原子写入一次配置。"""
+    if not isinstance(items, list):
+        raise ValueError("items must be a list")
+    keys = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("each item must be an object with engine, realm, model")
+        key = model_key(item.get("engine"), item.get("realm"), item.get("model") or item.get("id"))
+        if not key:
+            raise ValueError("invalid model item: %r" % (item,))
+        keys.append(key)
+    with _lock:
+        data = load()
+        current = set(disabled_models())
+        if enabled:
+            current.difference_update(keys)
+        else:
+            current.update(keys)
+        cleaned = sorted(current)
+        data["disabled_models"] = cleaned
+        save(data)
+    return cleaned
