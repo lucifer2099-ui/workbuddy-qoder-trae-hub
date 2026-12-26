@@ -104,8 +104,33 @@ export default function OverviewView() {
   const usageAllFailed = (usage.data?.failed?.length ?? 0) === ENGINES.length;
   const allFailed = health.isError || usageAllFailed;
   const loading = usage.isPending || health.isPending;
-  const empty = !loading && !allFailed && totals.requests === 0 && accountTotals.total === 0;
-  const successRate = ratio(totals.requests - totals.errors, totals.requests);
+  // All three engines record `requests` as succeeded/completed only and `errors` separately.
+  const succeeded = totals.requests;
+  const failedCount = totals.errors;
+  const attempts = succeeded + failedCount;
+  const empty = !loading && !allFailed && attempts === 0 && accountTotals.total === 0;
+  const successRate = ratio(succeeded, attempts);
+
+  const availabilityIssues = useMemo(() => {
+    const out: { eng: Engine; text: string }[] = [];
+    for (const eng of ENGINES) {
+      const info = engines[eng] as Record<string, unknown> | undefined;
+      if (!info || info.ok === false) continue;
+      const total = Number(info.accounts) || 0;
+      const ready = Number(info.accounts_ready) || 0;
+      const readyCurrent = info.accounts_ready_current_realm;
+      const curRealm = String(info.realm || '').toLowerCase();
+      if (total === 0) {
+        out.push({ eng, text: t('overview.avail.noAccounts', { engine: ENGINE_LABELS[eng] }) });
+      } else if (typeof readyCurrent === 'number' && readyCurrent === 0 && curRealm) {
+        const realmLabel = curRealm === 'cn' ? t('realm.cn.short') : curRealm === 'intl' ? t('realm.intl.short') : curRealm;
+        out.push({ eng, text: t('overview.avail.noReadyRealm', { engine: ENGINE_LABELS[eng], realm: realmLabel }) });
+      } else if (ready === 0) {
+        out.push({ eng, text: t('overview.avail.noReady', { engine: ENGINE_LABELS[eng] }) });
+      }
+    }
+    return out;
+  }, [engines, t]);
 
   function retryAll() {
     void health.refetch(); void usage.refetch(); void logs.refetch();
@@ -163,10 +188,45 @@ export default function OverviewView() {
         </div>
       ) : null}
 
+      {availabilityIssues.length ? (
+        <button
+          type="button"
+          data-testid="overview-availability-banner"
+          onClick={function () { navigate('/accounts'); }}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-warn/40 bg-warn-soft px-3 py-2 text-left text-[11.5px] text-warn transition-colors hover:brightness-95"
+        >
+          <span className="flex items-start gap-2">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>
+              <strong className="font-semibold">{t('overview.avail.prefix')}</strong>
+              {availabilityIssues.map(function (x) { return x.text; }).join(' / ')}
+            </span>
+          </span>
+          <span className="shrink-0 font-medium underline underline-offset-2">{t('overview.avail.goAccounts')}</span>
+        </button>
+      ) : null}
+
       {/* KPI 条 */}
       <div className="grid gap-3 @lg:grid-cols-2 @3xl:grid-cols-4">
-        <Kpi label={t('overview.kpi.requests')} value={fmt(totals.requests)} hint={t('engine.online', { up: String(ENGINES.filter(function (e) { return engines[e] && engines[e].ok !== false; }).length), total: String(ENGINES.length) })} />
-        <Kpi label={t('overview.kpi.errors')} value={fmt(totals.errors)} hint={successRate === undefined ? '—' : t('metrics.successRate') + ' ' + successRate.toFixed(1) + '%'} tone={totals.errors > 0 ? 'err' : undefined} />
+        <Kpi
+          label={t('overview.kpi.requests')}
+          value={fmt(attempts)}
+          hint={
+            attempts > 0
+              ? t('overview.kpi.okOfTotal', { ok: fmt(succeeded), total: fmt(attempts) }) + ' · ' + t('engine.online', { up: String(ENGINES.filter(function (e) { return engines[e] && engines[e].ok !== false; }).length), total: String(ENGINES.length) })
+              : t('engine.online', { up: String(ENGINES.filter(function (e) { return engines[e] && engines[e].ok !== false; }).length), total: String(ENGINES.length) })
+          }
+        />
+        <Kpi
+          label={t('overview.kpi.errors')}
+          value={fmt(failedCount)}
+          hint={
+            successRate === undefined
+              ? '—'
+              : t('metrics.successRate') + ' ' + successRate.toFixed(1) + '% (' + fmt(succeeded) + ' / ' + fmt(attempts) + ')'
+          }
+          tone={failedCount > 0 ? 'err' : undefined}
+        />
         <Kpi label={t('overview.kpi.tokens')} value={fmt(totals.tokens)} hint={t('overview.pool.ready') + ' ' + fmt(accountTotals.ready) + ' / ' + fmt(accountTotals.total)} />
         <Kpi label={t('overview.kpi.cost')} value={totals.cost > 0 ? money(totals.cost) : t('overview.kpi.noPricing')} hint={totals.credit > 0 ? t('overview.kpi.credits') + ' ' + fmt(totals.credit) : undefined} />
       </div>
@@ -187,17 +247,17 @@ export default function OverviewView() {
           </div>
         </Card>
 
-        <Card title={t('metrics.successRate')}>
+        <Card title={t('metrics.successRate')} subtitle={attempts > 0 ? t('overview.kpi.okOfTotal', { ok: fmt(succeeded), total: fmt(attempts) }) : '—'}>
           <div className="flex items-center gap-4">
             <Donut
-              segments={[{ value: Math.max(0, totals.requests - totals.errors), tone: 'accent-2' }, { value: totals.errors, tone: 'err' }]}
+              segments={[{ value: succeeded, tone: 'accent-2' }, { value: failedCount, tone: 'err' }]}
               centerLabel={successRate === undefined ? '—' : successRate.toFixed(1) + '%'}
               centerHint={t('metrics.successRate')}
               ariaLabel={t('metrics.successRate')}
             />
             <ul className="flex flex-col gap-1.5 text-[11.5px]">
-              <li className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ background: 'var(--accent-2)' }} />{t('common.ok')} <span className="tnum text-fg-mute">{fmt(Math.max(0, totals.requests - totals.errors))}</span></li>
-              <li className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ background: 'var(--err)' }} />{t('common.error')} <span className="tnum text-fg-mute">{fmt(totals.errors)}</span></li>
+              <li className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ background: 'var(--accent-2)' }} />{t('common.ok')} <span className="tnum text-fg-mute">{fmt(succeeded)}</span></li>
+              <li className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ background: 'var(--err)' }} />{t('common.error')} <span className="tnum text-fg-mute">{fmt(failedCount)}</span></li>
             </ul>
           </div>
         </Card>
