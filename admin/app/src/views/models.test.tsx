@@ -366,4 +366,104 @@ describe('ModelsView', () => {
     expect(hy3Free.getAttribute('title')).toBe('当前免费');
     expect(hy3Free.getAttribute('title')).not.toContain('2026-11-01');
   });
+
+  it('三态筛选：合并行任一引擎启用算在用、全部禁用算不在用，按钮带数量', async () => {
+    localStorage.setItem('lang', 'zh');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/hub/models/state')) {
+        return json({ ok: true, disabled_models: ['wb:cn:partial', 'wb:cn:off', 'qd:cn:off'] });
+      }
+      if (url.includes('/wb/models')) {
+        return json({ data: [{ id: 'partial', name: 'Partial Model' }, { id: 'off', name: 'Off Model' }] });
+      }
+      if (url.includes('/qd/models')) {
+        return json({
+          data: [
+            { id: 'partial', name: 'Partial Model' },
+            { id: 'off', name: 'Off Model' },
+            { id: 'qd-on', name: 'Qd Only' },
+          ],
+        });
+      }
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('Partial Model')).toBeInTheDocument());
+
+    const allBtn = screen.getByRole('button', { name: '全部' });
+    const onBtn = screen.getByRole('button', { name: '在用' });
+    const offBtn = screen.getByRole('button', { name: '不在用' });
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(onBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(offBtn).toHaveTextContent('1');
+    expect(onBtn).toHaveTextContent('2');
+    expect(screen.getByText('Off Model')).toBeInTheDocument();
+    expect(screen.getByText('Qd Only')).toBeInTheDocument();
+
+    // 在用：partial（wb 禁用 / qd 启用 → 任一启用即在用）与 qd-on
+    await userEvent.click(onBtn);
+    await waitFor(() => expect(screen.queryByText('Off Model')).toBeNull());
+    expect(screen.getByText('Partial Model')).toBeInTheDocument();
+    expect(screen.getByText('Qd Only')).toBeInTheDocument();
+    expect(onBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // 不在用：只有 off（两个引擎槽位都禁用）
+    await userEvent.click(offBtn);
+    await waitFor(() => expect(screen.queryByText('Qd Only')).toBeNull());
+    expect(screen.getByText('Off Model')).toBeInTheDocument();
+    expect(screen.queryByText('Partial Model')).toBeNull();
+
+    await userEvent.click(allBtn);
+    await waitFor(() => expect(screen.getByText('Qd Only')).toBeInTheDocument());
+    expect(screen.getByText('Partial Model')).toBeInTheDocument();
+    expect(screen.getByText('Off Model')).toBeInTheDocument();
+  });
+
+  it('在用/不在用与引擎标签页、realm、搜索叠加生效，空结果给空状态', async () => {
+    localStorage.setItem('lang', 'zh');
+    mockFetch((url) => {
+      if (url.includes('/health')) return json({ ok: true, engines: {} });
+      if (url.includes('/hub/models/state')) return json({ ok: true, disabled_models: ['qd:cn:beta-2'] });
+      if (url.includes('/wb/models')) {
+        return json({ data: [{ id: 'alpha-1', name: 'Alpha 1' }, { id: 'beta-2', name: 'Beta 2' }] });
+      }
+      if (url.includes('/qd/models')) {
+        return json({ data: [{ id: 'alpha-1', name: 'Alpha 1' }, { id: 'beta-2', name: 'Beta 2' }] });
+      }
+      return json({ data: [] });
+    });
+    renderView();
+    await waitFor(() => expect(screen.getByText('Alpha 1')).toBeInTheDocument());
+
+    // 合并页签：beta-2 的 wb 槽位仍启用 → 两条都在用
+    await userEvent.click(screen.getByRole('button', { name: '在用' }));
+    expect(screen.getByText('Alpha 1')).toBeInTheDocument();
+    expect(screen.getByText('Beta 2')).toBeInTheDocument();
+
+    // 切到 Qoder 单引擎页签：按该引擎槽位判定，beta-2 已禁用 → 从「在用」消失
+    await userEvent.click(screen.getByRole('tab', { name: 'Qoder' }));
+    await waitFor(() => expect(screen.queryByText('Beta 2')).toBeNull());
+    expect(screen.getByText('Alpha 1')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: '不在用' }));
+    await waitFor(() => expect(screen.getByText('Beta 2')).toBeInTheDocument());
+    expect(screen.queryByText('Alpha 1')).toBeNull();
+
+    // 叠加搜索：无匹配 → 空状态提示
+    await userEvent.type(screen.getByRole('textbox'), 'alpha');
+    await waitFor(() => expect(screen.getByText('没有匹配的模型')).toBeInTheDocument());
+
+    // 清空筛选：关键词与三态一起复位
+    await userEvent.click(screen.getByRole('button', { name: '清空筛选' }));
+    await waitFor(() => expect(screen.getByText('Alpha 1')).toBeInTheDocument());
+    expect(screen.getByText('Beta 2')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全部' })).toHaveAttribute('aria-pressed', 'true');
+
+    // 切到国际区：qd:intl:beta-2 未禁用 → 国际区「在用」包含 beta-2
+    await userEvent.click(screen.getByRole('button', { name: '在用' }));
+    await userEvent.click(screen.getByRole('tab', { name: '国际' }));
+    await waitFor(() => expect(screen.getByText('Beta 2')).toBeInTheDocument());
+    expect(screen.getByText('Alpha 1')).toBeInTheDocument();
+  });
 });

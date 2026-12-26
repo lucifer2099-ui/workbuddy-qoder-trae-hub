@@ -306,6 +306,7 @@ export default function ModelsView() {
   const qc = useQueryClient();
   const [scope, setScope] = useState<"all" | Engine>("all");
   const [realm, setRealm] = useState<Realm>("cn");
+  const [usage, setUsage] = useState<"all" | "on" | "off">("all");
   const [q, setQ] = useState("");
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const [caps, setCaps] = useState<{ vision: boolean; tools: boolean; reasoning: boolean }>({
@@ -474,7 +475,8 @@ export default function ModelsView() {
     return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
   }, [models.data]);
 
-  const rows = useMemo(() => {
+  /** 搜索 + 能力筛选后的行（尚未按在用/不在用筛），用于统计两态各多少条 */
+  const baseRows = useMemo(() => {
     const kw = q.trim().toLowerCase();
     return merged.filter((r) => {
       if (kw && !(r.name + " " + r.id).toLowerCase().includes(kw)) return false;
@@ -484,6 +486,23 @@ export default function ModelsView() {
       return true;
     });
   }, [merged, q, caps]);
+
+  /** 行内任一引擎槽位启用即算「在用」；全部槽位禁用才算「不在用」 */
+  const usageCounts = useMemo(() => {
+    let on = 0;
+    for (const r of baseRows) {
+      if (r.engines.some((e) => isSlotEnabled(r, e))) on += 1;
+    }
+    return { on, off: baseRows.length - on };
+  }, [baseRows, disabledSet, hasAuthoritativeState, realm]);
+
+  const rows = useMemo(() => {
+    if (usage === "all") return baseRows;
+    return baseRows.filter((r) => {
+      const anyOn = r.engines.some((e) => isSlotEnabled(r, e));
+      return usage === "on" ? anyOn : !anyOn;
+    });
+  }, [baseRows, usage, disabledSet, hasAuthoritativeState, realm]);
 
   const visibleItems = useMemo<ModelToggleItem[]>(() => {
     const seen = new Set<string>();
@@ -583,6 +602,28 @@ export default function ModelsView() {
               </button>
             ))}
           </div>
+          <div role="group" aria-label={t("models.usage.label")} className="flex gap-1 rounded-md border border-line p-0.5">
+            {(["all", "on", "off"] as const).map((u) => (
+              <button
+                key={u}
+                type="button"
+                aria-pressed={usage === u}
+                aria-label={t("models.usage." + u)}
+                onClick={() => setUsage(u)}
+                className={
+                  "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent " +
+                  (usage === u ? "bg-accent-soft font-medium text-accent" : "text-fg-dim hover:bg-surface-2")
+                }
+              >
+                <span>{t("models.usage." + u)}</span>
+                {u !== "all" ? (
+                  <span aria-hidden="true" className="tnum text-[10px] opacity-70">
+                    {u === "on" ? usageCounts.on : usageCounts.off}
+                  </span>
+                ) : null}
+              </button>
+            ))}
+          </div>
           <div className="flex gap-1">
             {(["vision", "tools", "reasoning"] as const).map((k) => (
               <button
@@ -640,9 +681,9 @@ export default function ModelsView() {
         {!models.isPending && !models.isError && rows.length === 0 ? (
           <EmptyState
             icon={<Boxes size={20} />}
-            title={t("accounts.filtered.empty")}
-            description={t("accounts.filtered.emptyDesc")}
-            action={<Button size="sm" variant="secondary" onClick={() => { setQ(""); setCaps({ vision: false, tools: false, reasoning: false }); }}>{t("accounts.filtered.reset")}</Button>}
+            title={t("models.filtered.empty")}
+            description={t("models.filtered.emptyDesc")}
+            action={<Button size="sm" variant="secondary" onClick={() => { setQ(""); setUsage("all"); setCaps({ vision: false, tools: false, reasoning: false }); }}>{t("models.filtered.reset")}</Button>}
           />
         ) : null}
 
