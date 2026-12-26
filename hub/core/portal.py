@@ -491,8 +491,17 @@ class PortalHandler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict) or type(body.get("revision")) is not int:
                     return self._json(400, {"error": "body must be an object with an integer revision"})
                 try:
+                    real_models = set()
+                    if "aliases" in body and body.get("aliases"):
+                        _up = {e: (keys.upstream_key(e) or "") for e in ENGINES}
+                        _snap = router.refresh_snapshot(self.server.ports, _up, self.server.route_snapshot)
+                        for _m in router.merged_model_list(_snap):
+                            _id = str(_m.get("id") or "").strip().lower()
+                            if _id:
+                                real_models.add(_id)
                     doc = orchestrator.save(body, engines, realms,
-                                            expected_revision=body.get("revision"))
+                                            expected_revision=body.get("revision"),
+                                            real_models=real_models or None)
                 except (TypeError, ValueError) as exc:
                     return self._json(400, {"error": str(exc)}, head_only=head_only)
                 return self._json(200, doc, head_only=head_only)
@@ -1227,6 +1236,13 @@ class PortalHandler(BaseHTTPRequestHandler):
         """
         body = self._read_body() if method in ("POST", "PUT", "PATCH") else b""
         model = router.extract_model(body)
+        _orch_cfg = orchestrator.load(list(ENGINES), list(router.REALMS))
+        _alias_from = None
+        if model:
+            _resolved, _alias_from = orchestrator.resolve_alias(model, _orch_cfg)
+            if _alias_from:
+                body = self._rewrite_model_in_body(body, _resolved)
+                model = _resolved
         # 同一份请求 5 秒内来两次 → 记一条带指纹的日志（客户端重发 vs 网关重试，
         # 这条日志是唯一可靠的判据）。
         _fp = _request_fingerprint(body)
@@ -1262,6 +1278,24 @@ class PortalHandler(BaseHTTPRequestHandler):
         disabled_set = settings.disabled_model_set()
         if lower_path(rest) in ("v1/models", "models"):
             data = router.merged_model_list(snapshot, disabled=disabled_set)
+            by_id = {str(d.get("id") or "").strip().lower(): d for d in data}
+            for _al in (_orch_cfg.get("aliases") or []):
+                if not _al.get("enabled", True):
+                    continue
+                _src = str(_al.get("from") or "").strip().lower()
+                _dst = str(_al.get("to") or "").strip().lower()
+                if not _src or _src in by_id or _dst not in by_id:
+                    continue
+                _tgt = by_id[_dst]
+                data.append({
+                    "id": _src,
+                    "object": "model",
+                    "owned_by": "hub",
+                    "alias_of": _dst,
+                    "engines": _tgt.get("engines") or {},
+                    "realm": _tgt.get("realm") or [],
+                    "realm_exclusive": _tgt.get("realm_exclusive", False),
+                })
             counts = {}
             for engine, realms in (snapshot.models or {}).items():
                 total_eng = 0
@@ -1406,9 +1440,14 @@ class PortalHandler(BaseHTTPRequestHandler):
         if last[0] < 400 and _orch_cfg is not None:
             orchestrator.record_affinity(
                 _sess_key, model, last_engine, reported, _orch_cfg.get("policy"))
+            _scope_key = (_rule or {}).get("id") or "__default__"
+            orchestrator.record_fill_first(
+                _scope_key, model, last_engine, reported, _orch_cfg.get("policy"))
         self._record_route(last_engine, reported, attempts, last[0], model)
         extra = [("X-Hub-Route", "%s:%s" % (last_engine, reported)),
                  ("X-Hub-Route-Attempts", json.dumps(attempts, ensure_ascii=False))]
+        if _alias_from:
+            extra.append(("X-Hub-Model-Alias", "%s->%s" % (_alias_from, model)))
         if _sess_key and _orch_cfg is not None and (_orch_cfg.get("policy") or {}).get("session_affinity", True):
             extra.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
         return self._relay(last[0], last[1], last[2], last_engine,
@@ -1632,8 +1671,19 @@ class PortalHandler(BaseHTTPRequestHandler):
         prefer = str((settings.routing() or {}).get("prefer_realm") or "cn").strip().lower()
         return prefer if prefer in router.REALMS else "cn"
 
+    @staticmethod
+    def _rewrite_model_in_body(body, new_model):
+        try:
+            doc = json.loads(body.decode("utf-8", "replace"))
+            if isinstance(doc, dict):
+                doc["model"] = new_model
+                return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        except Exception:
+            pass
+        return body
+
     def _handle_direct_orchestrated(self, engine, upstream_path, query, method, body,
-                                    model, requested, orch_cfg, disabled_set):
+                                    model, requested, orch_cfg, disabled_set, alias_from=None):
         """直连引擎聊天请求命中编排规则时的执行路径。
 
         语义：保持原直连入口的 disabled/model_not_found 拦截不变；规则命中后按
@@ -1700,9 +1750,14 @@ class PortalHandler(BaseHTTPRequestHandler):
         if last[0] < 400:
             orchestrator.record_affinity(
                 _sess_key, model, last_engine, reported, orch_cfg.get("policy"))
+            _scope_key = (_rule or {}).get("id") or "__default__"
+            orchestrator.record_fill_first(
+                _scope_key, model, last_engine, reported, orch_cfg.get("policy"))
         self._record_route(last_engine, reported, attempts, last[0], model)
         extra = [("X-Hub-Route", "%s:%s" % (last_engine, reported)),
                  ("X-Hub-Route-Attempts", json.dumps(attempts, ensure_ascii=False))]
+        if alias_from:
+            extra.append(("X-Hub-Model-Alias", "%s->%s" % (alias_from, model)))
         if _sess_key and (orch_cfg.get("policy") or {}).get("session_affinity", True):
             extra.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
         return self._relay(last[0], last[1], last[2], last_engine, extra_headers=extra)
@@ -1716,6 +1771,17 @@ class PortalHandler(BaseHTTPRequestHandler):
 
         disabled_set = settings.disabled_model_set()
         model = router.extract_model(body) if is_chat else ""
+        _alias_from = None
+        _orch_cfg = None
+        if is_chat and model:
+            try:
+                _orch_cfg = orchestrator.load(list(ENGINES), list(router.REALMS))
+                _resolved, _alias_from = orchestrator.resolve_alias(model, _orch_cfg)
+                if _alias_from:
+                    body = self._rewrite_model_in_body(body, _resolved)
+                    model = _resolved
+            except Exception:
+                _orch_cfg = None
         if is_chat and disabled_set and model:
             eff_realm = self._effective_realm_for_engine(engine, query)
             if settings.is_model_disabled(engine, eff_realm, model, disabled=disabled_set):
@@ -1726,9 +1792,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                 )
 
         # ★ 直连引擎请求也参与路由编排（仅当存在启用且命中的规则时介入；无规则时行为完全不变）
-        if is_chat and model:
+        if is_chat and model and _orch_cfg is not None:
             try:
-                _orch_cfg = orchestrator.load(list(ENGINES), list(router.REALMS))
                 _enabled_rules = [r for r in (_orch_cfg.get("rules") or []) if r.get("enabled")]
                 if _enabled_rules:
                     _params = urllib.parse.parse_qs(query or "")
@@ -1737,7 +1802,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     if _matched:
                         return self._handle_direct_orchestrated(
                             engine, upstream_path, query, method, body, model,
-                            _req_realm, _orch_cfg, disabled_set)
+                            _req_realm, _orch_cfg, disabled_set, alias_from=_alias_from)
             except Exception as _exc:
                 sys.stderr.write("[portal] direct routing skipped: %s\n" % (_exc,))
 

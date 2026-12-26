@@ -722,14 +722,17 @@ export type RouteRule = {
   match: { models: string[]; realms: string[]; engines: string[] };
   action: { chain: RouteHop[]; stop_on_miss: boolean };
 };
+export type RouteAlias = { from: string; to: string; enabled: boolean };
 export type RoutingDoc = {
   rules: RouteRule[];
   policy: { strategy: string; session_affinity: boolean; max_fallbacks: number };
+  aliases?: RouteAlias[];
   revision: number;
 };
 export type RoutePreview = {
   model: string; realm: string | null; matched_rule: string | null;
   matched_name: string | null; rules_total: number;
+  alias_from?: string; alias_to?: string;
   hops: { engine: string; realm: string; ready: number; holds_model: boolean }[];
 };
 

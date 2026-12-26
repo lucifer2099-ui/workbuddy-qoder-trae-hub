@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowDown, ArrowUp, Copy, Plus, Route as RouteIcon, Trash2 } from 'lucide-react';
-import { Badge, Button, Card, EmptyState, EngineBadge, Input, Switch } from '@/components/ui';
-import { hubRouting, hubRoutingSave, hubRoutePreview, type Engine, type RoutePreview, type RouteRule, type RoutingDoc } from '@/lib/api';
+import { Badge, Button, Card, EmptyState, EngineBadge, Input, Switch, TableWrap, Td, Th, Tr } from '@/components/ui';
+import { hubRouting, hubRoutingSave, hubRoutePreview, engineModels, type Engine, type RouteAlias, type RoutePreview, type RouteRule, type RoutingDoc } from '@/lib/api';
 import { useLang } from '@/lib/i18n';
 
 const ENGINES: Engine[] = ['wb', 'qd', 'trae'];
@@ -50,10 +50,34 @@ export default function RoutingView() {
   const { t } = useLang();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ['hub-routing'], queryFn: hubRouting, staleTime: 10_000 });
-  const doc: RoutingDoc = q.data ?? { rules: [], policy: DEFAULT_POLICY, revision: 0 };
+  const doc: RoutingDoc = q.data ?? { rules: [], policy: DEFAULT_POLICY, aliases: [], revision: 0 };
+
+  const modelsQuery = useQuery({
+    queryKey: ['routing-model-options'],
+    queryFn: async () => {
+      const ids = new Set<string>();
+      await Promise.all(
+        ENGINES.flatMap((eng) =>
+          REALMS.map(async (rlm) => {
+            try {
+              const res = await engineModels(eng, rlm);
+              for (const row of res.data || []) {
+                const id = String(row.id || '').trim();
+                if (id) ids.add(id);
+              }
+            } catch { /* ignore single engine fetch failure */ }
+          }),
+        ),
+      );
+      return Array.from(ids).sort((a, b) => a.localeCompare(b));
+    },
+    staleTime: 60_000,
+  });
+  const modelOptions = modelsQuery.data ?? [];
 
   const [draftRules, setDraftRules] = useState<RouteRule[] | null>(null);
   const [draftPolicy, setDraftPolicy] = useState<RoutingDoc['policy'] | null>(null);
+  const [draftAliases, setDraftAliases] = useState<RouteAlias[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
@@ -63,7 +87,8 @@ export default function RoutingView() {
 
   const rules = useMemo(() => sortRules(draftRules ?? doc.rules), [draftRules, doc.rules]);
   const policy = draftPolicy ?? doc.policy;
-  const dirty = draftRules !== null || draftPolicy !== null;
+  const aliases = draftAliases ?? doc.aliases ?? [];
+  const dirty = draftRules !== null || draftPolicy !== null || draftAliases !== null;
 
   const setRules = (next: RouteRule[]) => {
     setDraftRules(sortRules(next));
@@ -108,9 +133,10 @@ export default function RoutingView() {
     setBusy(true);
     setNotice(null);
     try {
-      const saved = await hubRoutingSave({ rules, policy, revision: doc.revision });
+      const saved = await hubRoutingSave({ rules, policy, aliases, revision: doc.revision });
       setDraftRules(null);
       setDraftPolicy(null);
+      setDraftAliases(null);
       setNotice({ tone: 'ok', text: t('routing.saved', { rev: saved.revision ?? doc.revision + 1 }) });
       await qc.invalidateQueries({ queryKey: ['hub-routing'] });
     } catch (e) {
@@ -137,6 +163,23 @@ export default function RoutingView() {
   const resetDraft = () => {
     setDraftRules(null);
     setDraftPolicy(null);
+    setDraftAliases(null);
+    setNotice(null);
+  };
+
+  const addAlias = () => {
+    setDraftAliases([...aliases, { from: '', to: modelOptions[0] || '', enabled: true }]);
+    setNotice(null);
+  };
+
+  const updateAlias = (idx: number, patch: Partial<RouteAlias>) => {
+    const next = aliases.map((a, i) => (i === idx ? { ...a, ...patch } : a));
+    setDraftAliases(next);
+    setNotice(null);
+  };
+
+  const removeAlias = (idx: number) => {
+    setDraftAliases(aliases.filter((_, i) => i !== idx));
     setNotice(null);
   };
 
@@ -209,12 +252,14 @@ export default function RoutingView() {
             >
               <option value="first-available">{t('routing.strategy.firstAvailable')}</option>
               <option value="round-robin">{t('routing.strategy.roundRobin')}</option>
-              <option value="fill-first" disabled>{t('routing.strategy.fillFirst')}</option>
+              <option value="fill-first">{t('routing.strategy.fillFirst')}</option>
             </select>
             <p className="text-[11px] text-fg-mute">
               {policy.strategy === 'round-robin'
                 ? t('routing.strategy.roundRobinHint')
-                : t('routing.strategy.firstAvailableHint')}
+                : policy.strategy === 'fill-first'
+                  ? t('routing.strategy.fillFirstHint')
+                  : t('routing.strategy.firstAvailableHint')}
             </p>
           </div>
 
@@ -520,6 +565,11 @@ export default function RoutingView() {
         {pv ? (
           <div className="mt-3 rounded-lg border border-line-faint bg-surface-2/40 p-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              {pv.alias_from && pv.alias_to ? (
+                <Badge tone="info">
+                  {t('routing.alias.resolved', { from: pv.alias_from, to: pv.alias_to })}
+                </Badge>
+              ) : null}
               <Badge tone={pv.matched_name ? 'info' : 'neutral'}>
                 {pv.matched_name
                   ? t('routing.previewMatched', { name: pv.matched_name })
@@ -565,9 +615,80 @@ export default function RoutingView() {
         ) : null}
       </Card>
 
-      {/* ④ 模型别名映射（后端暂不支持，诚实说明不硬加假表单） */}
-      <Card title={`④ ${t('routing.aliasNoteTitle')}`} subtitle={t('routing.aliasNoteDesc')}>
-        <p className="text-xs text-fg-mute">—</p>
+      {/* ④ 模型别名映射（from → to） */}
+      <Card
+        title={`④ ${t('routing.aliasNoteTitle')}`}
+        subtitle={t('routing.aliasNoteDesc')}
+        actions={(
+          <Button size="sm" variant="secondary" icon={<Plus size={14} />} onClick={addAlias}>
+            {t('routing.alias.add')}
+          </Button>
+        )}
+      >
+        {aliases.length === 0 ? (
+          <p className="text-xs text-fg-mute">{t('routing.alias.empty')}</p>
+        ) : (
+          <TableWrap>
+            <thead>
+              <tr>
+                <Th>{t('routing.alias.from')}</Th>
+                <Th>{t('routing.alias.to')}</Th>
+                <Th className="w-24 text-center">{t('routing.enabled')}</Th>
+                <Th className="w-20 text-right">{t('routing.delete')}</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {aliases.map((a, idx) => (
+                <Tr key={idx} data-testid="routing-alias-row">
+                  <Td>
+                    <Input
+                      value={a.from}
+                      aria-label={t('routing.alias.from')}
+                      placeholder="fast-chat"
+                      onChange={(e) => updateAlias(idx, { from: e.target.value })}
+                      className="h-8 font-mono text-xs"
+                    />
+                  </Td>
+                  <Td>
+                    <select
+                      value={a.to}
+                      aria-label={t('routing.alias.to')}
+                      onChange={(e) => updateAlias(idx, { to: e.target.value })}
+                      className="h-8 w-full rounded-md border border-line bg-surface-2 px-2 font-mono text-xs text-fg"
+                    >
+                      <option value="">{t('routing.alias.pickModel')}</option>
+                      {a.to && !modelOptions.includes(a.to) ? (
+                        <option value={a.to}>{a.to}</option>
+                      ) : null}
+                      {modelOptions.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  </Td>
+                  <Td className="text-center">
+                    <div className="inline-flex justify-center">
+                      <Switch
+                        checked={a.enabled}
+                        label={`${a.from || 'alias'} ${a.enabled ? t('routing.enabled') : t('routing.disabled')}`}
+                        onCheckedChange={(v) => updateAlias(idx, { enabled: v })}
+                      />
+                    </div>
+                  </Td>
+                  <Td className="text-right">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-label={t('routing.delete')}
+                      onClick={() => removeAlias(idx)}
+                    >
+                      <Trash2 size={13} />
+                    </Button>
+                  </Td>
+                </Tr>
+              ))}
+            </tbody>
+          </TableWrap>
+        )}
       </Card>
     </div>
   );

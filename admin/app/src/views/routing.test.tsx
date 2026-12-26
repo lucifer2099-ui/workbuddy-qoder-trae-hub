@@ -124,4 +124,47 @@ describe('RoutingView', () => {
     await waitFor(() => expect(sentToken).toBe('tk'));
     expect(screen.getByText('已保存（版本 r2）')).toBeInTheDocument();
   });
+
+  it('策略支持选择 fill-first，且别名表支持新增、选目标、保存和删除', async () => {
+    let serverAliases: { from: string; to: string; enabled: boolean }[] = [];
+    let savedPayload: { policy?: { strategy?: string }; aliases?: { from: string; to: string; enabled: boolean }[] } = {};
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/api/hub/routing') && method === 'POST') {
+        savedPayload = JSON.parse(String(init?.body || '{}'));
+        serverAliases = savedPayload.aliases ?? [];
+        return json({ ...savedPayload, revision: 2 });
+      }
+      if (url.includes('/api/hub/routing')) {
+        return json({
+          rules: [],
+          policy: { strategy: savedPayload.policy?.strategy ?? 'first-available', session_affinity: true, max_fallbacks: 2 },
+          aliases: serverAliases,
+          revision: savedPayload.policy ? 2 : 1,
+        });
+      }
+      if (url.includes('/models')) {
+        return json({ data: [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }] });
+      }
+      return json({});
+    }));
+    renderView();
+    await waitFor(() => expect(screen.getByLabelText('调度策略')).toBeInTheDocument());
+
+    await userEvent.selectOptions(screen.getByLabelText('调度策略'), 'fill-first');
+    expect(screen.getByText(/固定优先使用链上第一个槽位/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: '新增别名' }));
+    await waitFor(() => expect(screen.getByTestId('routing-alias-row')).toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText('别名（客户端请求名）'), 'fast-glm');
+    await userEvent.selectOptions(screen.getByLabelText('目标（真实模型）'), 'glm-5.3-flash');
+
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(savedPayload.policy?.strategy).toBe('fill-first'));
+    expect(savedPayload.aliases).toEqual([{ from: 'fast-glm', to: 'glm-5.3-flash', enabled: true }]);
+
+    await userEvent.click(screen.getByRole('button', { name: '删除' }));
+    expect(screen.queryByTestId('routing-alias-row')).toBeNull();
+  });
 });

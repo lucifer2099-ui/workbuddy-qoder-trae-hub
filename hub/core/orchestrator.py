@@ -20,13 +20,14 @@ import uuid
 from hub.core import paths
 
 _LOCK = threading.RLock()
-STRATEGIES = ("first-available", "round-robin")
+STRATEGIES = ("first-available", "round-robin", "fill-first")
 DEFAULT_POLICY = {
     "strategy": "first-available",
     "session_affinity": True,
     "max_fallbacks": 2,
 }
 _RR = {}          # (rule_id, model) -> 上次用的下标，round-robin 用
+_FILL_ACTIVE = {} # (scope_key, model) -> (engine, realm) 当前填充优先槽位
 
 #: 会话粘性缓存：(session_key, model) -> (engine, realm, ts)
 AFFINITY_TTL_SECONDS = 600.0
@@ -106,6 +107,89 @@ def normalize_policy(value):
     }
 
 
+def normalize_aliases(items, real_models=None):
+    """校验并规范化模型别名表（禁止链式、禁止成环、禁止与真实模型同名冲突）。"""
+    if items is None:
+        return []
+    if not isinstance(items, list) or len(items) > 256:
+        raise ValueError("aliases must be an array of at most 256 items")
+    real_set = {str(m).strip().lower() for m in (real_models or ()) if str(m).strip()}
+    out = []
+    seen_from = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("别名条目必须是对象")
+        src = str(item.get("from") or "").strip().lower()[:120]
+        dst = str(item.get("to") or "").strip().lower()[:120]
+        if not src or not dst:
+            raise ValueError("别名的 from 和 to 均不能为空")
+        if src == dst:
+            raise ValueError("别名 %r 不能指向自身" % src)
+        if src in seen_from:
+            raise ValueError("别名 %r 重复" % src)
+        if real_set and src in real_set:
+            raise ValueError("别名 %r 与现有真实模型同名冲突" % src)
+        seen_from.add(src)
+        out.append({"from": src, "to": dst, "enabled": item.get("enabled", True) is not False})
+    # 禁止链式（别名指向别名）与成环
+    for entry in out:
+        if entry["to"] in seen_from:
+            raise ValueError("别名 %r → %r 不能链式指向另一个别名或成环" % (entry["from"], entry["to"]))
+    return out
+
+
+def resolve_alias(model, cfg=None):
+    """解析模型别名；返回 (resolved_model, matched_alias_from_or_None)。"""
+    raw = str(model or "").strip()
+    low = raw.lower()
+    if not low:
+        return raw, None
+    if cfg is None:
+        return raw, None
+    for entry in (cfg.get("aliases") or []):
+        if not entry.get("enabled", True):
+            continue
+        if str(entry.get("from") or "").strip().lower() == low:
+            return str(entry.get("to") or "").strip(), low
+    return raw, None
+
+
+def apply_fill_first(candidates, scope_key, model, policy=None, requested_realm=None):
+    """fill-first：优先固定使用上次成功的槽位；若不在候选中则顺延到第 1 个可用槽位。"""
+    if not candidates or len(candidates) <= 1:
+        return candidates
+    if not policy or policy.get("strategy") != "fill-first":
+        return candidates
+    mk = (str(scope_key or "__default__"), str(model or "").strip().lower())
+    with _LOCK:
+        active = _FILL_ACTIVE.get(mk)
+    if not active or active not in candidates:
+        return candidates
+    req = str(requested_realm or "").strip().lower()
+    if req in ("cn", "intl") and active[1] != req:
+        return candidates
+    if candidates[0] == active:
+        return candidates
+    return [active] + [c for c in candidates if c != active]
+
+
+def record_fill_first(scope_key, model, engine, realm, policy=None):
+    """在 fill-first 策略下记录当前活跃槽位；失败换槽成功后固定到新槽位，不回轮。"""
+    if not model or not engine:
+        return
+    if not policy or policy.get("strategy") != "fill-first":
+        return
+    mk = (str(scope_key or "__default__"), str(model or "").strip().lower())
+    with _LOCK:
+        _FILL_ACTIVE[mk] = (str(engine).strip().lower(), str(realm or "").strip().lower())
+
+
+def clear_fill_state():
+    """清空 fill-first 活跃槽位状态（测试用）。"""
+    with _LOCK:
+        _FILL_ACTIVE.clear()
+
+
 def load(engines, realms):
     """读配置；文件不存在/损坏都回落到默认（面板永远能打开）。"""
     with _LOCK:
@@ -126,11 +210,15 @@ def load(engines, realms):
             seen.add(rule["id"])
             rules.append(rule)
         rules.sort(key=lambda r: (r["priority"], r["name"]))
+        try:
+            aliases = normalize_aliases(raw.get("aliases"))
+        except ValueError:
+            aliases = []
         return {"rules": rules, "policy": normalize_policy(raw.get("policy")),
-                "revision": raw.get("revision") or 0}
+                "aliases": aliases, "revision": raw.get("revision") or 0}
 
 
-def save(payload, engines, realms, expected_revision=None):
+def save(payload, engines, realms, expected_revision=None, real_models=None):
     """整表保存（乐观锁：revision 不符则拒绝）。"""
     with _LOCK:
         current = load(engines, realms)
@@ -145,7 +233,10 @@ def save(payload, engines, realms, expected_revision=None):
         if len(ids) != len(set(ids)):
             raise ValueError("规则 id 重复")
         rules.sort(key=lambda r: (r["priority"], r["name"]))
+        raw_aliases = payload.get("aliases") if "aliases" in payload else current.get("aliases", [])
+        aliases = normalize_aliases(raw_aliases, real_models=real_models)
         doc = {"rules": rules, "policy": normalize_policy(payload.get("policy")),
+               "aliases": aliases,
                "revision": int(current["revision"]) + 1, "saved_at": int(time.time())}
         os.makedirs(os.path.dirname(_path()), exist_ok=True)
         tmp = _path() + ".tmp"
@@ -301,8 +392,17 @@ def reorder(candidates, model, realm, available, cfg, advance=True):
     policy = (cfg or {}).get("policy") or DEFAULT_POLICY
     first_engine = candidates[0][0]
     rule = match_rule(rules, model, realm, first_engine)
+    limit = int(policy.get("max_fallbacks") or 0) + 1
     if not rule:
-        return candidates, None
+        ordered = apply_fill_first(list(candidates), "__default__", model, policy, requested_realm=realm)
+        if policy.get("strategy") == "round-robin" and len(ordered) > 1:
+            key = ("__default__", str(model or ""))
+            with _LOCK:
+                idx = _RR.get(key, 0) % len(ordered)
+                if advance:
+                    _RR[key] = idx + 1
+            ordered = ordered[idx:] + ordered[:idx]
+        return ordered[:max(1, limit)], None
 
     chain = []
     for hop in rule["action"]["chain"]:
@@ -314,32 +414,39 @@ def reorder(candidates, model, realm, available, cfg, advance=True):
         # 规则指向的组合当前都不在候选里 —— fail-open 用默认链，除非显式关闭
         if rule["action"].get("stop_on_miss"):
             return [], rule
-        return candidates, rule
+        ordered = apply_fill_first(list(candidates), rule["id"], model, policy, requested_realm=realm)
+        return ordered[:max(1, limit)], rule
 
     rest = [c for c in candidates if c not in chain]
     merged = chain + rest
-    if policy.get("strategy") == "round-robin" and len(merged) > 1:
+    if policy.get("strategy") == "fill-first":
+        merged = apply_fill_first(merged, rule["id"], model, policy, requested_realm=realm)
+    elif policy.get("strategy") == "round-robin" and len(merged) > 1:
         key = (rule["id"], str(model or ""))
         with _LOCK:
             idx = _RR.get(key, 0) % len(merged)
             if advance:
                 _RR[key] = idx + 1
         merged = merged[idx:] + merged[:idx]
-    limit = int(policy.get("max_fallbacks") or 0) + 1
     return merged[:max(1, limit)], rule
 
 
 def preview(model, realm, engines, realms, snapshot_ready, snapshot_holds, candidates_for):
     """干跑：命中哪条规则、最终链长什么样、每一跳是否可用。无副作用。"""
     cfg = load(engines, realms)
-    base = list(candidates_for(model, realm) or [])
-    available = set((e, r) for (e, r) in base if snapshot_holds(e, r, model))
-    ordered, rule = reorder(base, model, realm, available, cfg, advance=False)
+    resolved_model, alias_from = resolve_alias(model, cfg)
+    base = list(candidates_for(resolved_model, realm) or [])
+    available = set((e, r) for (e, r) in base if snapshot_holds(e, r, resolved_model))
+    ordered, rule = reorder(base, resolved_model, realm, available, cfg, advance=False)
     hops = []
     for eng, rl in ordered:
         hops.append({"engine": eng, "realm": rl,
                      "ready": int((snapshot_ready or {}).get(eng) or 0),
                      "holds_model": (eng, rl) in available})
-    return {"model": model, "realm": realm, "matched_rule": (rule or {}).get("id"),
-            "matched_name": (rule or {}).get("name"), "hops": hops,
-            "policy": cfg["policy"], "rules_total": len(cfg["rules"])}
+    out = {"model": resolved_model, "realm": realm, "matched_rule": (rule or {}).get("id"),
+           "matched_name": (rule or {}).get("name"), "hops": hops,
+           "policy": cfg["policy"], "rules_total": len(cfg["rules"])}
+    if alias_from:
+        out["alias_from"] = alias_from
+        out["alias_to"] = resolved_model
+    return out
