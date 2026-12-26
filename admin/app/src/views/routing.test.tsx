@@ -167,4 +167,68 @@ describe('RoutingView', () => {
     await userEvent.click(screen.getByRole('button', { name: '删除' }));
     expect(screen.queryByTestId('routing-alias-row')).toBeNull();
   });
+
+  it('别名目标下拉按平台分组、同名去重合并平台、保留不可用目标并显示说明文案', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/hub/routing')) {
+        return json({
+          rules: [],
+          policy: { strategy: 'first-available', session_affinity: true, max_fallbacks: 2 },
+          aliases: [{ from: 'legacy-alias', to: 'offline-model-x', enabled: true }],
+          revision: 1,
+        });
+      }
+      if (url.includes('/api/wb/models?realm=cn')) {
+        return json({
+          data: [
+            { id: 'deepseek-v4.1-flash', enabled: true },
+            { id: 'hy4.1-flash', enabled: true },
+            { id: 'disabled-only-model', enabled: false },
+          ],
+        });
+      }
+      if (url.includes('/api/qd/models?realm=cn')) {
+        return json({
+          data: [
+            { id: 'deepseek-v4.1-flash', enabled: true },
+            { id: 'Qwen3.8-Max', enabled: true },
+          ],
+        });
+      }
+      if (url.includes('/api/trae/models?realm=intl')) {
+        return json({ data: [{ id: 'gpt-5-mini', enabled: true }] });
+      }
+      if (url.includes('/models')) return json({ data: [] });
+      return json({});
+    }));
+    renderView();
+    await waitFor(() => expect(screen.getByTestId('routing-alias-row')).toBeInTheDocument());
+    expect(screen.getByText('别名只映射到模型名，具体走哪个平台由路由规则决定；需要锁定平台请在路由规则里指定。')).toBeInTheDocument();
+
+    const select = screen.getByLabelText('目标（真实模型）') as HTMLSelectElement;
+    await waitFor(() => expect(select.querySelectorAll('optgroup').length).toBeGreaterThanOrEqual(3));
+
+    // Saved unavailable target stays visible and grayed
+    const unavailableOpt = Array.from(select.options).find((o) => o.value === 'offline-model-x');
+    expect(unavailableOpt?.textContent).toBe('offline-model-x（不可用）');
+    expect(select.className).toContain('text-fg-mute');
+
+    // Same-name model deduplicated into a single option listing available platforms
+    const multiOpts = Array.from(select.options).filter((o) => o.value === 'deepseek-v4.1-flash');
+    expect(multiOpts).toHaveLength(1);
+    expect(multiOpts[0].textContent).toBe('deepseek-v4.1-flash（wb·cn、qd·cn）');
+
+    // Single-platform models grouped under platform labels with engine·realm prefix
+    const groupLabels = Array.from(select.querySelectorAll('optgroup')).map((g) => g.label);
+    expect(groupLabels).toContain('多平台共有');
+    expect(groupLabels).toContain('WorkBuddy 国内');
+    expect(groupLabels).toContain('Qoder 国内');
+    expect(groupLabels).toContain('Trae 国际');
+    expect(Array.from(select.options).find((o) => o.value === 'hy4.1-flash')?.textContent).toBe('wb·cn · hy4.1-flash');
+    expect(Array.from(select.options).find((o) => o.value === 'Qwen3.8-Max')?.textContent).toBe('qd·cn · Qwen3.8-Max');
+    expect(Array.from(select.options).find((o) => o.value === 'gpt-5-mini')?.textContent).toBe('trae·intl · gpt-5-mini');
+    // Disabled model excluded from available list
+    expect(Array.from(select.options).find((o) => o.value === 'disabled-only-model')).toBeUndefined();
+  });
 });

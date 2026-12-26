@@ -7,6 +7,8 @@ import { useLang } from '@/lib/i18n';
 
 const ENGINES: Engine[] = ['wb', 'qd', 'trae'];
 const REALMS = ['cn', 'intl'] as const;
+const PLATFORM_ORDER = ENGINES.flatMap((eng) => REALMS.map((rlm) => ({ eng, rlm, key: `${eng}:${rlm}` })));
+const PLATFORM_RANK = new Map(PLATFORM_ORDER.map((p, i) => [p.key, i]));
 
 const DEFAULT_POLICY: RoutingDoc['policy'] = {
   strategy: 'first-available',
@@ -55,25 +57,46 @@ export default function RoutingView() {
   const modelsQuery = useQuery({
     queryKey: ['routing-model-options'],
     queryFn: async () => {
-      const ids = new Set<string>();
+      const byModel = new Map<string, Set<string>>();
       await Promise.all(
-        ENGINES.flatMap((eng) =>
-          REALMS.map(async (rlm) => {
-            try {
-              const res = await engineModels(eng, rlm);
-              for (const row of res.data || []) {
-                const id = String(row.id || '').trim();
-                if (id) ids.add(id);
-              }
-            } catch { /* ignore single engine fetch failure */ }
-          }),
-        ),
+        PLATFORM_ORDER.map(async ({ eng, rlm, key }) => {
+          try {
+            const res = await engineModels(eng, rlm);
+            for (const row of res.data || []) {
+              if (row.enabled === false) continue;
+              const id = String(row.id || '').trim();
+              if (!id) continue;
+              const set = byModel.get(id) ?? new Set<string>();
+              set.add(key);
+              byModel.set(id, set);
+            }
+          } catch { /* ignore single engine fetch failure */ }
+        }),
       );
-      return Array.from(ids).sort((a, b) => a.localeCompare(b));
+      return Array.from(byModel.entries())
+        .map(([id, set]) => ({
+          id,
+          platforms: Array.from(set).sort((a, b) => (PLATFORM_RANK.get(a) ?? 99) - (PLATFORM_RANK.get(b) ?? 99)),
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id));
     },
     staleTime: 60_000,
   });
-  const modelOptions = modelsQuery.data ?? [];
+  const modelEntries = modelsQuery.data ?? [];
+  const availableModelIds = useMemo(() => new Set(modelEntries.map((m) => m.id)), [modelEntries]);
+  const multiPlatformModels = useMemo(
+    () => modelEntries.filter((m) => m.platforms.length > 1),
+    [modelEntries],
+  );
+  const singlePlatformGroups = useMemo(
+    () => PLATFORM_ORDER
+      .map((p) => ({
+        ...p,
+        items: modelEntries.filter((m) => m.platforms.length === 1 && m.platforms[0] === p.key),
+      }))
+      .filter((g) => g.items.length > 0),
+    [modelEntries],
+  );
 
   const [draftRules, setDraftRules] = useState<RouteRule[] | null>(null);
   const [draftPolicy, setDraftPolicy] = useState<RoutingDoc['policy'] | null>(null);
@@ -168,7 +191,7 @@ export default function RoutingView() {
   };
 
   const addAlias = () => {
-    setDraftAliases([...aliases, { from: '', to: modelOptions[0] || '', enabled: true }]);
+    setDraftAliases([...aliases, { from: '', to: modelEntries[0]?.id || '', enabled: true }]);
     setNotice(null);
   };
 
@@ -650,20 +673,52 @@ export default function RoutingView() {
                     />
                   </Td>
                   <Td>
-                    <select
-                      value={a.to}
-                      aria-label={t('routing.alias.to')}
-                      onChange={(e) => updateAlias(idx, { to: e.target.value })}
-                      className="h-8 w-full rounded-md border border-line bg-surface-2 px-2 font-mono text-xs text-fg"
-                    >
-                      <option value="">{t('routing.alias.pickModel')}</option>
-                      {a.to && !modelOptions.includes(a.to) ? (
-                        <option value={a.to}>{a.to}</option>
-                      ) : null}
-                      {modelOptions.map((m) => (
-                        <option key={m} value={m}>{m}</option>
-                      ))}
-                    </select>
+                    {(() => {
+                      const isUnavailable = Boolean(a.to) && !availableModelIds.has(a.to);
+                      return (
+                        <select
+                          value={a.to}
+                          aria-label={t('routing.alias.to')}
+                          onChange={(e) => updateAlias(idx, { to: e.target.value })}
+                          className={`h-8 w-full rounded-md border border-line bg-surface-2 px-2 font-mono text-xs ${
+                            isUnavailable ? 'text-fg-mute' : 'text-fg'
+                          }`}
+                        >
+                          <option value="">{t('routing.alias.pickModel')}</option>
+                          {isUnavailable ? (
+                            <option value={a.to} className="text-fg-mute">
+                              {t('routing.alias.unavailableOpt', { model: a.to })}
+                            </option>
+                          ) : null}
+                          {multiPlatformModels.length > 0 ? (
+                            <optgroup label={t('routing.alias.groupMulti')}>
+                              {multiPlatformModels.map((m) => {
+                                const platforms = m.platforms
+                                  .map((p) => p.replace(':', '·'))
+                                  .join(t('routing.alias.platformSep'));
+                                return (
+                                  <option key={m.id} value={m.id}>
+                                    {t('routing.alias.multiOpt', { model: m.id, platforms })}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          ) : null}
+                          {singlePlatformGroups.map((g) => (
+                            <optgroup
+                              key={g.key}
+                              label={t(`routing.alias.group.${g.eng}.${g.rlm}`)}
+                            >
+                              {g.items.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {`${g.eng}·${g.rlm} · ${m.id}`}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                      );
+                    })()}
                   </Td>
                   <Td className="text-center">
                     <div className="inline-flex justify-center">
@@ -689,6 +744,9 @@ export default function RoutingView() {
             </tbody>
           </TableWrap>
         )}
+        <p className="mt-2.5 text-[11.5px] leading-relaxed text-fg-mute">
+          {t('routing.alias.platformNote')}
+        </p>
       </Card>
     </div>
   );
