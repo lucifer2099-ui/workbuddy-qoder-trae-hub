@@ -1349,6 +1349,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             candidates = [c for c in candidates if str(c[0]).lower() in scope_engines]
         _rule = None
         _orch_cfg = None
+        _used_sticky = False
         _sess_key = orchestrator.session_key(key, body, self.headers)
         # 路由编排（第 200 轮）：用户规则把默认候选链重排/收窄。命中就用规则的
         # 顺序，未命中保持原链；规则里 stop_on_miss 才会 fail-closed。
@@ -1405,8 +1406,34 @@ class PortalHandler(BaseHTTPRequestHandler):
             _q0 = forwarded
             if _realm0:
                 _q0 = (_q0 + "&" if _q0 else "") + "realm=" + _realm0
+            _policy0 = (_orch_cfg.get("policy") or {}) if _orch_cfg is not None else {}
+            _has_sticky = bool(_sess_key and _orch_cfg is not None and _policy0.get("session_affinity", True))
+            def _stream_headers(_st, _served_realm, _att):
+                _hdrs = [("X-Hub-Route", "%s:%s" % (_eng0, _served_realm)),
+                         ("X-Hub-Route-Attempts", json.dumps(_att, ensure_ascii=False))]
+                if _alias_from:
+                    _hdrs.append(("X-Hub-Model-Alias", "%s->%s" % (_alias_from, model)))
+                if _has_sticky:
+                    _hdrs.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
+                return _hdrs
+            def _stream_done(_st, _served_realm, _att):
+                if _st < 400 and _orch_cfg is not None:
+                    orchestrator.record_affinity(
+                        _sess_key, model, _eng0, _served_realm, _policy0)
+                    _scope_key = (_rule or {}).get("id") or "__default__"
+                    orchestrator.record_fill_first(
+                        _scope_key, model, _eng0, _served_realm, _policy0)
+                self._record_route(
+                    _eng0, _served_realm, _att, _st, model,
+                    rule=_rule,
+                    strategy=_policy0.get("strategy"),
+                    alias_from=_alias_from,
+                    sticky=(_used_sticky if _has_sticky else None))
             if self._proxy_stream(_eng0, "/" + rest, _q0, method, body,
-                                  upstream.get(_eng0), accept_retryable=False):
+                                  upstream.get(_eng0), accept_retryable=False,
+                                  requested_realm=_realm0 or "",
+                                  header_builder=_stream_headers,
+                                  on_done=_stream_done):
                 # 响应已经在 _proxy_stream 里发完了，这里只结束处理
                 return None
         # ★ 已经给客户端写过字节（流式半途失败）时**不能再重发**：
@@ -1437,18 +1464,25 @@ class PortalHandler(BaseHTTPRequestHandler):
                 served_realm = value
                 break
         reported = served_realm or attempts[-1]["realm"] or "auto"
+        _policy_end = (_orch_cfg.get("policy") or {}) if _orch_cfg is not None else {}
+        _has_sticky_end = bool(_sess_key and _orch_cfg is not None and _policy_end.get("session_affinity", True))
         if last[0] < 400 and _orch_cfg is not None:
             orchestrator.record_affinity(
-                _sess_key, model, last_engine, reported, _orch_cfg.get("policy"))
+                _sess_key, model, last_engine, reported, _policy_end)
             _scope_key = (_rule or {}).get("id") or "__default__"
             orchestrator.record_fill_first(
-                _scope_key, model, last_engine, reported, _orch_cfg.get("policy"))
-        self._record_route(last_engine, reported, attempts, last[0], model)
+                _scope_key, model, last_engine, reported, _policy_end)
+        self._record_route(
+            last_engine, reported, attempts, last[0], model,
+            rule=_rule,
+            strategy=_policy_end.get("strategy"),
+            alias_from=_alias_from,
+            sticky=(_used_sticky if _has_sticky_end else None))
         extra = [("X-Hub-Route", "%s:%s" % (last_engine, reported)),
                  ("X-Hub-Route-Attempts", json.dumps(attempts, ensure_ascii=False))]
         if _alias_from:
             extra.append(("X-Hub-Model-Alias", "%s->%s" % (_alias_from, model)))
-        if _sess_key and _orch_cfg is not None and (_orch_cfg.get("policy") or {}).get("session_affinity", True):
+        if _has_sticky_end:
             extra.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
         return self._relay(last[0], last[1], last[2], last_engine,
                            extra_headers=extra)
@@ -1508,7 +1542,8 @@ class PortalHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _record_route(self, engine, realm, attempts, status, model):
+    def _record_route(self, engine, realm, attempts, status, model,
+                      rule=None, strategy=None, alias_from=None, sticky=None):
         """把一次合并路由决策追加到 logs/route.jsonl —— 一行一条。
 
         面板回答「今天多少走 wb/qd、cn/intl、多少次回退」就靠它。
@@ -1526,6 +1561,15 @@ class PortalHandler(BaseHTTPRequestHandler):
                    "chain": [{"engine": a.get("engine"), "realm": a.get("realm") or "",
                               "status": a.get("status")} for a in (attempts or [])],
                    "model": str(model or "")[:60]}
+            if rule:
+                row["rule_id"] = str(rule.get("id") or "")
+                row["rule_name"] = str(rule.get("name") or "")
+            if strategy:
+                row["strategy"] = str(strategy)
+            if alias_from:
+                row["alias_from"] = str(alias_from)
+            if sticky is not None:
+                row["sticky"] = bool(sticky)
             with open(route_log, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         except Exception:
@@ -1747,18 +1791,25 @@ class PortalHandler(BaseHTTPRequestHandler):
                 served_realm = value
                 break
         reported = served_realm or attempts[-1]["realm"] or "auto"
+        _d_policy = (orch_cfg.get("policy") or {})
+        _d_has_sticky = bool(_sess_key and _d_policy.get("session_affinity", True))
         if last[0] < 400:
             orchestrator.record_affinity(
-                _sess_key, model, last_engine, reported, orch_cfg.get("policy"))
+                _sess_key, model, last_engine, reported, _d_policy)
             _scope_key = (_rule or {}).get("id") or "__default__"
             orchestrator.record_fill_first(
-                _scope_key, model, last_engine, reported, orch_cfg.get("policy"))
-        self._record_route(last_engine, reported, attempts, last[0], model)
+                _scope_key, model, last_engine, reported, _d_policy)
+        self._record_route(
+            last_engine, reported, attempts, last[0], model,
+            rule=_rule,
+            strategy=_d_policy.get("strategy"),
+            alias_from=alias_from,
+            sticky=(_used_sticky if _d_has_sticky else None))
         extra = [("X-Hub-Route", "%s:%s" % (last_engine, reported)),
                  ("X-Hub-Route-Attempts", json.dumps(attempts, ensure_ascii=False))]
         if alias_from:
             extra.append(("X-Hub-Model-Alias", "%s->%s" % (alias_from, model)))
-        if _sess_key and (orch_cfg.get("policy") or {}).get("session_affinity", True):
+        if _d_has_sticky:
             extra.append(("X-Hub-Session-Sticky", "1" if _used_sticky else "0"))
         return self._relay(last[0], last[1], last[2], last_engine, extra_headers=extra)
 
@@ -1863,7 +1914,8 @@ class PortalHandler(BaseHTTPRequestHandler):
         self._relay(status, payload, pairs, engine)
 
     def _proxy_stream(self, engine, upstream_path, query, method, body, upstream_key,
-                      accept_retryable=True):
+                      accept_retryable=True, requested_realm="", header_builder=None,
+                      on_done=None):
         """边收边发（SSE）。返回 True 表示已经完整应答，调用方不要再写。
 
         只在「上游真的给了 text/event-stream」时才走这条；否则返回 False，
@@ -1891,12 +1943,23 @@ class PortalHandler(BaseHTTPRequestHandler):
             # 否则客户端只会看到第一跳的 429/503，重试逻辑等于被废掉。
             if not accept_retryable and resp.status in router.RETRYABLE_STATUS:
                 return False
+            served_realm = ""
+            for _rn in ("X-WB-Realm", "X-Qoder-Realm"):
+                _rv = str(resp.getheader(_rn) or "").strip()
+                if _rv:
+                    served_realm = _rv
+                    break
+            reported_realm = served_realm or str(requested_realm or "").strip() or "auto"
+            attempts = [{"engine": engine, "realm": str(requested_realm or ""), "status": resp.status}]
+            extra_headers = header_builder(resp.status, reported_realm, attempts) if header_builder else []
             ctype = str(resp.getheader("Content-Type") or "")
             if "text/event-stream" not in ctype.lower():
                 payload = resp.read()
                 pairs = resp.getheaders()
-                self._relay(resp.status, payload, pairs, engine)
+                self._relay(resp.status, payload, pairs, engine, extra_headers=extra_headers)
                 self._stream_committed = True
+                if on_done:
+                    on_done(resp.status, reported_realm, attempts)
                 return True
             self.send_response(resp.status)
             for name, value in resp.getheaders():
@@ -1904,11 +1967,15 @@ class PortalHandler(BaseHTTPRequestHandler):
                     continue
                 self.send_header(name, value)
             self.send_header("X-Hub-Engine", engine)
+            for name, value in (extra_headers or []):
+                self.send_header(name, value)
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             # 一旦给客户端写出过字节，就不能再重发整个请求（否则客户端收到两遍）
             self._stream_committed = True
+            if on_done:
+                on_done(resp.status, reported_realm, attempts)
             _stream_usage = {"in": 0, "out": 0, "total": 0, "seen": False}
             _tail = b""
             while True:
