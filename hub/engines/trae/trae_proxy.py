@@ -6341,29 +6341,8 @@ def trae_solo_chat(account, payload, timeout=180):
         _fallback_mid = _fp.trae_machine_id(uid)
     except Exception:
         _fallback_dev, _fallback_mid = uid, ""
-    dev = str(extra.get("device_id") or os.environ.get("TRAE_DEVICE_ID") or _fallback_dev).strip()
-    mid = str(extra.get("machine_id") or os.environ.get("TRAE_MACHINE_ID") or _fallback_mid).strip()
-    headers = {
-        "Accept": "text/event-stream",
-        "Content-Type": "application/json",
-        "User-Agent": "Trae/0.1.61 antigravity-cockpit-tools",
-        "Authorization": "Cloud-IDE-JWT " + token,
-        "X-Cloudide-Token": token,
-        "X-Ide-Token": token,
-        "X-Uid": uid,
-        "X-Machine-Id": mid,
-        "X-Device-Id": dev,
-        "X-App-Id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
-        "X-App-Version": "default",
-        "X-Ide-Version": "0.1.61",
-        "X-Ide-Version-Code": "20260820",
-        "X-App-Version-Code": "20260820",
-        "X-Ide-Version-Type": "stable",
-        "X-Device-Type": "windows",
-        "X-OS-Version": "Windows 11 Pro",
-        "X-Device-Brand": "83DG",
-        "Request-Traffic-Type": "prod",
-    }
+    import trae_risk_guard as _trg
+    headers = _trg.build_cn_solo_headers(account, uid, token)
     model = str(payload.get("model") or "deepseek-v4.1-flash").strip()
     model = (_solo_agent_only_key(model)
              or SOLO_MODEL_ALIASES.get(model, model).removesuffix("-solo"))
@@ -12126,6 +12105,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         if is_account_route:
             return self._handle_accounts(path, payload)
+        # Risk-control guards for direct Trae inference routes (RPM, dup 0.5s, concurrency)
+        import trae_risk_guard as _trg
+        if path != "/v1/messages/count_tokens":
+            _is_dup, _dup_gap, _dup_fp = _trg.check_duplicate(payload, ACCOUNTS_DIR)
+            if _is_dup:
+                log("duplicate request suppressed fp=%s gap=%.2fs" % (_dup_fp, _dup_gap), level="WARN", tag="chat")
+                return self._error(429, "duplicate request suppressed (fp=%s)" % _dup_fp, "rate_limit_error")
+            _rpm_ok, _rpm_wait = _trg.gateway_rate_allow(ACCOUNTS_DIR)
+            if not _rpm_ok:
+                return self._error(429, "gateway RPM limit exceeded; retry in %.0fs" % _rpm_wait, "rate_limit_error")
+            _slot_limit = trae_settings.account_max_concurrent(ACCOUNTS_DIR)
+            if _slot_limit > 0 and POOL is not None:
+                try:
+                    _ready_cnt = max(1, len([a for a in POOL.list() if getattr(a, "enabled", True)]))
+                except Exception:
+                    _ready_cnt = 1
+                _gw_limit = _slot_limit * _ready_cnt
+            else:
+                _gw_limit = _slot_limit
+            if not _trg.acquire_slot("__gateway__", limit=_gw_limit):
+                return self._error(429, "trae concurrency limit reached (%d in flight); retry shortly" % _gw_limit, "rate_limit_error")
+        try:
+            return self._dispatch_trae_inference(path, payload)
+        finally:
+            if path != "/v1/messages/count_tokens":
+                _trg.release_slot("__gateway__")
+
+    def _dispatch_trae_inference(self, path, payload):
         if str(payload.get("model") or "").startswith(QODER_PREFIX) and path not in ("/v1/chat/completions", "/chat/completions"):
             return self._error(400, "Qoder currently supports Chat Completions only", "unsupported_protocol")
         if path in ("/v1/responses", "/responses"):

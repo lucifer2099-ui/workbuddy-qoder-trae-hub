@@ -143,6 +143,90 @@ def set_panel_password(accounts_dir, password):
         save(accounts_dir, data)
 
 
+DEFAULT_ACCOUNT_MAX_CONCURRENT = 1
+MAX_ACCOUNT_MAX_CONCURRENT = 32
+DEFAULT_GATEWAY_RATE_PER_MIN = 60
+MAX_GATEWAY_RATE_PER_MIN = 6000
+DEFAULT_DUP_REJECT_SECONDS = 0.5
+
+
+def account_max_concurrent(accounts_dir):
+    """Per-account concurrent chat cap for Trae (default 1; 0 = unlimited)."""
+    env_raw = os.environ.get("TRAE_ACCOUNT_MAX_CONCURRENT")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            v = int(env_raw.strip())
+            if 0 <= v <= MAX_ACCOUNT_MAX_CONCURRENT:
+                return v
+        except ValueError:
+            pass
+    data = load(accounts_dir)
+    if "account_max_concurrent" not in data:
+        return DEFAULT_ACCOUNT_MAX_CONCURRENT
+    val = data.get("account_max_concurrent")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > MAX_ACCOUNT_MAX_CONCURRENT:
+        return DEFAULT_ACCOUNT_MAX_CONCURRENT
+    return val
+
+
+def set_account_max_concurrent(accounts_dir, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MAX_ACCOUNT_MAX_CONCURRENT:
+        raise ValueError("account_max_concurrent must be an integer in 0..%d" % MAX_ACCOUNT_MAX_CONCURRENT)
+    with _lock:
+        data = load(accounts_dir)
+        data["account_max_concurrent"] = value
+        save(accounts_dir, data)
+    return value
+
+
+def gateway_rate_per_min(accounts_dir):
+    """Gateway-level RPM limit for Trae (default 60 RPM; 0 = unlimited)."""
+    env_raw = os.environ.get("TRAE_GATEWAY_RATE_PER_MIN")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            v = int(env_raw.strip())
+            if 0 <= v <= MAX_GATEWAY_RATE_PER_MIN:
+                return v
+        except ValueError:
+            pass
+    data = load(accounts_dir)
+    if "gateway_rate_per_min" not in data:
+        return DEFAULT_GATEWAY_RATE_PER_MIN
+    val = data.get("gateway_rate_per_min")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > MAX_GATEWAY_RATE_PER_MIN:
+        return DEFAULT_GATEWAY_RATE_PER_MIN
+    return val
+
+
+def set_gateway_rate_per_min(accounts_dir, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MAX_GATEWAY_RATE_PER_MIN:
+        raise ValueError("gateway_rate_per_min must be an integer in 0..%d" % MAX_GATEWAY_RATE_PER_MIN)
+    with _lock:
+        data = load(accounts_dir)
+        data["gateway_rate_per_min"] = value
+        save(accounts_dir, data)
+    return value
+
+
+def dup_reject_seconds(accounts_dir):
+    """Suppress identical chat POSTs within this window in seconds (default 0.5; 0 = off)."""
+    env_raw = os.environ.get("TRAE_DUP_REJECT_SECONDS")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            v = float(env_raw.strip())
+            if 0.0 <= v <= 60.0:
+                return v
+        except ValueError:
+            pass
+    data = load(accounts_dir)
+    if "dup_reject_seconds" not in data:
+        return DEFAULT_DUP_REJECT_SECONDS
+    val = data.get("dup_reject_seconds")
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0 or val > 60:
+        return DEFAULT_DUP_REJECT_SECONDS
+    return float(val)
+
+
 def api_key_override(accounts_dir):
     """Return (key, is_set). `is_set` means the panel manages the key."""
     data = load(accounts_dir)
