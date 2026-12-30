@@ -1508,6 +1508,16 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
             snapshot[uid] = {"ok": False, "skipped": True,
                              "reason": "intl_no_checkin", "earned_credit": 0}
             continue
+        import trae_risk_guard as _trg
+        _acc_dir = _trg.accounts_dir_of(account)
+        _cd = _trg.checkin_cooldown_status(_acc_dir, uid)
+        if _cd.get("blocked"):
+            skipped += 1
+            _why = "永久需重登" if _cd.get("permanent") else ("冷却剩余 %.0fs" % _cd.get("remaining_sec", 0))
+            logs.append("— [%s] 签到跳过（%s：%s）" % (name, _cd.get("error_type"), _why))
+            snapshot[uid] = {"ok": False, "skipped": True, "reason": "checkin_cooldown",
+                             "error_type": _cd.get("error_type"), "cooldown": _cd, "earned_credit": 0}
+            continue
         if calls_made:
             delay = _pace(pacing, calls_made, waits)
             paced_seconds += delay
@@ -1520,10 +1530,13 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
         except Exception as exc:                       # noqa: BLE001
             failed += 1
             msg = _scrub(str(exc), 200)
-            logs.append("! [%s] 签到失败：%s" % (name, msg))
-            snapshot[uid] = {"ok": False, "error": msg, "earned_credit": 0}
+            _ent = _trg.record_checkin_failure(_acc_dir, uid, msg, status=getattr(exc, "code", 0) or 0)
+            logs.append("! [%s] 签到失败（%s）：%s" % (name, _ent.get("error_type"), msg))
+            snapshot[uid] = {"ok": False, "error": msg, "error_type": _ent.get("error_type"),
+                             "cooldown_until": _ent.get("cooldown_until"), "earned_credit": 0}
             continue
         if res.get("ok"):
+            _trg.record_checkin_success(_acc_dir, uid, credits=res.get("credits") or 0)
             if res.get("already"):
                 already += 1
                 logs.append("✓ [%s] 今日已签到（积分 %s）"
@@ -1536,8 +1549,11 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                                res.get("credits") or 0))
         else:
             failed += 1
-            logs.append("! [%s] 签到未生效：%s"
-                        % (name, res.get("message") or "未知原因"))
+            _ent = _trg.record_checkin_failure(_acc_dir, uid, res.get("message") or "", status=res.get("status") or 0)
+            res["error_type"] = _ent.get("error_type")
+            res["cooldown_until"] = _ent.get("cooldown_until")
+            logs.append("! [%s] 签到未生效（%s）：%s"
+                        % (name, _ent.get("error_type"), res.get("message") or "未知原因"))
         snapshot[uid] = dict(res)
         try:
             account.extra = dict(getattr(account, "extra", {}) or {})
@@ -2514,25 +2530,42 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                 "claimed": [], "credits": {"ok": False}, "skipped": True,
                 "next_available_at": None, "next_available_note": ""}
     client = _client_module()
+    import trae_risk_guard as _trg
+    _acc_dir = _trg.accounts_dir_of(account)
+    _uid = _uid_of(account)
+    _cd = _trg.checkin_cooldown_status(_acc_dir, _uid)
+    if _cd.get("blocked"):
+        _why = "永久需重登" if _cd.get("permanent") else ("冷却剩余 %.0fs" % _cd.get("remaining_sec", 0))
+        msg = "签到跳过（%s：%s）" % (_cd.get("error_type"), _why)
+        return {"ok": False, "logs": ["— " + msg], "earned_credit": 0,
+                "message": msg, "error_type": _cd.get("error_type"),
+                "claimed": [], "credits": {"ok": False}, "skipped": True,
+                "next_available_at": None, "next_available_note": ""}
     try:
         res = client.claim_checkin(account, realm="cn")
     except Exception as exc:                           # noqa: BLE001
         msg = _scrub(str(exc), 300)
-        return {"ok": False, "logs": ["! 签到失败：%s" % msg],
+        _ent = _trg.record_checkin_failure(_acc_dir, _uid, msg, status=getattr(exc, "code", 0) or 0)
+        return {"ok": False, "logs": ["! 签到失败（%s）：%s" % (_ent.get("error_type"), msg)],
                 "earned_credit": 0, "error": msg, "message": msg,
+                "error_type": _ent.get("error_type"),
+                "cooldown_until": _ent.get("cooldown_until"),
                 "claimed": [], "credits": {"ok": False},
                 "next_available_at": None, "next_available_note": ""}
     name = _name_of(account)
     logs = []
     if res.get("already"):
+        _trg.record_checkin_success(_acc_dir, _uid, credits=res.get("credits") or 0)
         logs.append("✓ [%s] 今日已签到（积分 %s）"
                     % (name, res.get("credits")))
     elif res.get("ok"):
+        _trg.record_checkin_success(_acc_dir, _uid, credits=res.get("credits") or 0)
         logs.append("✓ [%s] 签到成功，到账 +%s（积分 %s）"
                     % (name, res.get("earned_credit") or 0,
                        res.get("credits") or 0))
     else:
-        logs.append("! [%s] 签到未生效：%s" % (name, res.get("message") or "未知原因"))
+        _ent = _trg.record_checkin_failure(_acc_dir, _uid, res.get("message") or "", status=res.get("status") or 0)
+        logs.append("! [%s] 签到未生效（%s）：%s" % (name, _ent.get("error_type"), res.get("message") or "未知原因"))
     return {
         "ok": bool(res.get("ok")),
         "logs": logs,

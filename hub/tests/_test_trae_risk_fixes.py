@@ -85,6 +85,48 @@ class TraeRiskFixesTest(unittest.TestCase):
                 text = fh.read().lower()
             self.assertNotIn("antigravity-cockpit-tools", text, "found leaked UA in %s" % fname)
 
+    def test_p1_checkin_cooldown_state_machine_and_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # PlanLimit -> 12h
+            e_pl = trae_risk_guard.record_checkin_failure(tmp, "u1", "PlanLimit reached", status=403, now=1000.0)
+            self.assertEqual(e_pl["error_type"], "PlanLimit")
+            self.assertFalse(e_pl["permanent"])
+            self.assertEqual(e_pl["cooldown_until"], 1000.0 + 12 * 3600.0)
+            self.assertTrue(trae_risk_guard.checkin_cooldown_status(tmp, "u1", now=1005.0)["blocked"])
+            # Auto-clear on success with credits > 0
+            self.assertFalse(trae_risk_guard.record_checkin_success(tmp, "u1", credits=0))
+            self.assertTrue(trae_risk_guard.record_checkin_success(tmp, "u1", credits=100))
+            self.assertFalse(trae_risk_guard.checkin_cooldown_status(tmp, "u1", now=1005.0)["blocked"])
+            # 429 -> 60s
+            e_rl = trae_risk_guard.record_checkin_failure(tmp, "u2", "rate limit", status=429, now=1000.0)
+            self.assertEqual(e_rl["error_type"], "SoftRate")
+            self.assertEqual(e_rl["cooldown_until"], 1060.0)
+            # 404 -> 60s
+            e_nf = trae_risk_guard.record_checkin_failure(tmp, "u3", "not found", status=404, now=1000.0)
+            self.assertEqual(e_nf["error_type"], "NotFound")
+            self.assertEqual(e_nf["cooldown_until"], 1060.0)
+            # 5xx -> 10min then doubles to 20min
+            e_s1 = trae_risk_guard.record_checkin_failure(tmp, "u4", "bad gateway", status=502, now=1000.0)
+            e_s2 = trae_risk_guard.record_checkin_failure(tmp, "u4", "bad gateway", status=502, now=1000.0)
+            self.assertEqual(e_s1["cooldown_until"], 1600.0)
+            self.assertEqual(e_s2["cooldown_until"], 2200.0)
+            # 401 -> permanent SessionDead (NOT cleared by success)
+            e_401 = trae_risk_guard.record_checkin_failure(tmp, "u5", "unauthorized", status=401, now=1000.0)
+            self.assertEqual(e_401["error_type"], "SessionDead")
+            self.assertTrue(e_401["permanent"])
+            self.assertFalse(trae_risk_guard.record_checkin_success(tmp, "u5", credits=500))
+            self.assertTrue(trae_risk_guard.checkin_cooldown_status(tmp, "u5", now=9999999.0)["blocked"])
+
+    def test_p2_max_rotate_default_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TRAE_MAX_ROTATE", None)
+                self.assertEqual(trae_settings.max_rotate(tmp), 3)
+                trae_settings.set_max_rotate(tmp, 5)
+                self.assertEqual(trae_settings.max_rotate(tmp), 5)
+                os.environ["TRAE_MAX_ROTATE"] = "2"
+                self.assertEqual(trae_settings.max_rotate(tmp), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

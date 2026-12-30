@@ -7847,7 +7847,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
     saw_429 = False
     waited_cool = False
 
-    for _ in range(total + 2):
+    max_rot = trae_settings.max_rotate(ACCOUNTS_DIR)
+    for _ in range(min(total + 2, max_rot)):
         account = POOL.pick_for_session(realm=realm, session_key=session_key,
                                         exclude=tried, model=model) if POOL else None
         if account is None:

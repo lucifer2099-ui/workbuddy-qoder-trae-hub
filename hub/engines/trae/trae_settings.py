@@ -148,6 +148,37 @@ MAX_ACCOUNT_MAX_CONCURRENT = 32
 DEFAULT_GATEWAY_RATE_PER_MIN = 60
 MAX_GATEWAY_RATE_PER_MIN = 6000
 DEFAULT_DUP_REJECT_SECONDS = 0.5
+DEFAULT_MAX_ROTATE = 3
+MAX_MAX_ROTATE = 32
+
+
+def max_rotate(accounts_dir):
+    """Maximum account rotations per chat request (default 3; 1..32)."""
+    env_raw = os.environ.get("TRAE_MAX_ROTATE")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            v = int(env_raw.strip())
+            if 1 <= v <= MAX_MAX_ROTATE:
+                return v
+        except ValueError:
+            pass
+    data = load(accounts_dir)
+    if "max_rotate" not in data:
+        return DEFAULT_MAX_ROTATE
+    val = data.get("max_rotate")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > MAX_MAX_ROTATE:
+        return DEFAULT_MAX_ROTATE
+    return val
+
+
+def set_max_rotate(accounts_dir, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > MAX_MAX_ROTATE:
+        raise ValueError("max_rotate must be an integer in 1..%d" % MAX_MAX_ROTATE)
+    with _lock:
+        data = load(accounts_dir)
+        data["max_rotate"] = value
+        save(accounts_dir, data)
+    return value
 
 
 def account_max_concurrent(accounts_dir):

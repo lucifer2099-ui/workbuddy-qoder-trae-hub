@@ -165,3 +165,156 @@ def reset_state():
         _CONC_ACTIVE.clear()
     with _DUP_LOCK:
         _DUP_SEEN.clear()
+
+
+# ---------------------------------------------------------------------------
+# Typed persistent check-in cooldown state machine
+# ---------------------------------------------------------------------------
+_CHECKIN_CD_LOCK = threading.Lock()
+_CHECKIN_CD_FILE = "checkin_cooldowns.json"
+
+CHECKIN_COOLDOWN_PLAN_LIMIT = 12 * 3600.0   # 12h
+CHECKIN_COOLDOWN_SOFT_RATE = 60.0           # 60s
+CHECKIN_COOLDOWN_NOT_FOUND = 60.0           # 60s
+CHECKIN_COOLDOWN_SERVER_BASE = 600.0        # 10min (cumulative)
+CHECKIN_COOLDOWN_SERVER_MAX = 2 * 3600.0    # cap 2h
+CHECKIN_COOLDOWN_CLIENT = 60.0              # 60s
+
+
+def _checkin_cd_path(accounts_dir):
+    return os.path.join(str(accounts_dir or ""), _CHECKIN_CD_FILE)
+
+
+def accounts_dir_of(account):
+    """Best-effort accounts directory for an Account object (empty string if unknown)."""
+    path = str(getattr(account, "path", "") or "").strip()
+    if path:
+        return os.path.dirname(path)
+    return str(getattr(account, "accounts_dir", "") or "").strip()
+
+
+def _load_checkin_cd(accounts_dir):
+    path = _checkin_cd_path(accounts_dir)
+    if not accounts_dir or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_checkin_cd(accounts_dir, data):
+    if not accounts_dir:
+        return
+    os.makedirs(accounts_dir, exist_ok=True)
+    path = _checkin_cd_path(accounts_dir)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def classify_checkin_error(message, status=0):
+    """Classify a check-in error into (error_type, cooldown_seconds, permanent)."""
+    msg = str(message or "").lower()
+    st = int(status or 0)
+    if (st == 401 or "401" in msg or "1001" in msg or "unauthorized" in msg
+            or "token expired" in msg or "invalid token" in msg or "re-login" in msg
+            or "重新登录" in msg or "凭证过期" in msg or "会话失效" in msg):
+        return "SessionDead", 0.0, True
+    if ("planlimit" in msg or "plan limit" in msg or "4008" in msg
+            or "quota" in msg or "limit reached" in msg or "上限" in msg or "今日已达" in msg):
+        return "PlanLimit", CHECKIN_COOLDOWN_PLAN_LIMIT, False
+    if (st == 429 or "429" in msg or "4011" in msg or "rate limit" in msg
+            or "too many" in msg or "频繁" in msg or "限流" in msg):
+        return "SoftRate", CHECKIN_COOLDOWN_SOFT_RATE, False
+    if st == 404 or "404" in msg or "not found" in msg:
+        return "NotFound", CHECKIN_COOLDOWN_NOT_FOUND, False
+    if (500 <= st <= 599 or "500" in msg or "502" in msg or "503" in msg or "504" in msg
+            or "bad gateway" in msg or "timeout" in msg or "timed out" in msg or "server error" in msg):
+        return "Server", CHECKIN_COOLDOWN_SERVER_BASE, False
+    return "Client", CHECKIN_COOLDOWN_CLIENT, False
+
+
+def record_checkin_failure(accounts_dir, uid, message, status=0, now=None):
+    """Persist a typed check-in cooldown for uid."""
+    now = time.time() if now is None else float(now)
+    err_type, base_cd, permanent = classify_checkin_error(message, status=status)
+    key = str(uid or "").strip()
+    if not key:
+        return {"error_type": err_type, "permanent": permanent, "cooldown_until": 0.0, "failures": 1}
+    with _CHECKIN_CD_LOCK:
+        data = _load_checkin_cd(accounts_dir)
+        prev = data.get(key) if isinstance(data.get(key), dict) else {}
+        if err_type == "Server":
+            fails = int(prev.get("server_failures") or 0) + 1
+            cd = min(CHECKIN_COOLDOWN_SERVER_BASE * (2 ** (fails - 1)), CHECKIN_COOLDOWN_SERVER_MAX)
+        else:
+            fails = int(prev.get("failures") or 0) + 1
+            cd = base_cd
+        entry = {
+            "error_type": err_type,
+            "permanent": bool(permanent),
+            "cooldown_until": 0.0 if permanent else (now + cd),
+            "failures": fails,
+            "server_failures": fails if err_type == "Server" else 0,
+            "last_error": str(message or "")[:200],
+            "updated_at": now,
+        }
+        data[key] = entry
+        _save_checkin_cd(accounts_dir, data)
+        return entry
+
+
+def record_checkin_success(accounts_dir, uid, credits=0):
+    """Clear check-in cooldown on success with credits > 0 (never clears SessionDead)."""
+    key = str(uid or "").strip()
+    if not key:
+        return False
+    try:
+        cred = float(credits or 0)
+    except (TypeError, ValueError):
+        cred = 0.0
+    if cred <= 0:
+        return False
+    with _CHECKIN_CD_LOCK:
+        data = _load_checkin_cd(accounts_dir)
+        entry = data.get(key)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("permanent") or entry.get("error_type") == "SessionDead":
+            return False
+        data.pop(key, None)
+        _save_checkin_cd(accounts_dir, data)
+        return True
+
+
+def checkin_cooldown_status(accounts_dir, uid, now=None):
+    """Check whether uid is currently blocked from check-in by a persisted cooldown."""
+    now = time.time() if now is None else float(now)
+    key = str(uid or "").strip()
+    if not key:
+        return {"blocked": False, "error_type": "", "permanent": False, "remaining_sec": 0.0}
+    with _CHECKIN_CD_LOCK:
+        data = _load_checkin_cd(accounts_dir)
+        entry = data.get(key)
+    if not isinstance(entry, dict):
+        return {"blocked": False, "error_type": "", "permanent": False, "remaining_sec": 0.0}
+    if entry.get("permanent"):
+        return {
+            "blocked": True,
+            "error_type": str(entry.get("error_type") or "SessionDead"),
+            "permanent": True,
+            "remaining_sec": 0.0,
+        }
+    until = float(entry.get("cooldown_until") or 0.0)
+    if until > now:
+        return {
+            "blocked": True,
+            "error_type": str(entry.get("error_type") or ""),
+            "permanent": False,
+            "remaining_sec": round(until - now, 1),
+        }
+    return {"blocked": False, "error_type": "", "permanent": False, "remaining_sec": 0.0}
