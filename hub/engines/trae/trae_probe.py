@@ -82,15 +82,39 @@ def _bucket(data, realm):
 def _status_from_error(exc):
     code = getattr(exc, "code", None)
     text = str(exc or "")
-    if code in (4015, 4019) or "risk control" in text.lower():
+    low = text.lower()
+    if "please update your client" in low or "请升级客户端" in text:
+        return "client_upgrade_required"
+    if code in (4015, 4019) or "risk control" in low:
         return "risk_control"
-    if code in (4023, 4003) or "model" in text.lower() and "not" in text.lower():
+    if code in (4023, 4003) or "model" in low and "not" in low:
         return "unavailable"
     if code in (401, 403):
         return "auth"
     if code in (429,):
         return "rate_limited"
     return "error"
+
+
+# Legacy CN models only served by deprecated /api/ide/v1/llm_raw_chat, which
+# now rejects requests with "Please update your client to the latest version".
+# They are absent from trae_catalog_cn.json and trae_v5.py.
+DEPRECATED_CN_LEGACY_MODELS = frozenset({
+    "seed_m8",
+    "doubao_1_5_thinking_pro",
+    "deepseek-r1",
+    "deepseek-v3",
+    "deepseek-v3-0324",
+    "argon",
+})
+
+
+def is_deprecated_probe_model(model, realm="cn"):
+    if str(os.environ.get("TRAE_PROBE_INCLUDE_DEPRECATED") or "").strip() == "1":
+        return False
+    if str(realm or "").strip().lower() != "cn":
+        return False
+    return str(model or "").strip().lower() in DEPRECATED_CN_LEGACY_MODELS
 
 
 def probe_one(account, model, realm, timeout=60):
@@ -121,9 +145,15 @@ def probe_one(account, model, realm, timeout=60):
         if errors:
             err = errors[0] if isinstance(errors[0], dict) else {"message": str(errors[0])}
             code = err.get("code")
-            result["status"] = "risk_control" if code in (4015, 4019) else "error"
-            result["error"] = (err.get("message") or err.get("error") or
-                               ("上游错误 %s" % code))[:300]
+            err_msg = (err.get("message") or err.get("error") or
+                       ("上游错误 %s" % code))[:300]
+            if "please update your client" in err_msg.lower() or "请升级客户端" in err_msg:
+                result["status"] = "client_upgrade_required"
+            elif code in (4015, 4019):
+                result["status"] = "risk_control"
+            else:
+                result["status"] = "error"
+            result["error"] = err_msg
         else:
             result["ok"] = True
             result["status"] = "ok"
@@ -161,9 +191,26 @@ def probe_models(accounts, models, limit=None, force=False, stale_seconds=86400,
         realm = item.get("realm") or "cn"
         if not key:
             continue
+        if is_deprecated_probe_model(key, realm):
+            skipped += 1
+            row = {
+                "model": key, "realm": realm, "ok": False,
+                "status": "deprecated", "at": time.time(),
+                "elapsed_ms": 0,
+                "error": "legacy llm_raw_chat model disabled (Please update your client); skipped from probe",
+                "reply": "", "cached": True,
+            }
+            cached_rows.append((key, row))
+            results.append(row)
+            continue
         old = health_for(key, realm)
-        if (not force and isinstance(old, dict) and old.get("ok")
-                and time.time() - float(old.get("at") or 0) < stale_seconds):
+        _old_status = (old or {}).get("status") if isinstance(old, dict) else ""
+        _skip_fresh = (
+            not force and isinstance(old, dict)
+            and (old.get("ok") or _old_status in ("client_upgrade_required", "deprecated"))
+            and time.time() - float(old.get("at") or 0) < stale_seconds
+        )
+        if _skip_fresh:
             skipped += 1
             cached_rows.append((key, old))
             results.append(dict(old, cached=True))

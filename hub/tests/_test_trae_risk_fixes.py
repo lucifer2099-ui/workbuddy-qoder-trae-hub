@@ -127,6 +127,28 @@ class TraeRiskFixesTest(unittest.TestCase):
                 os.environ["TRAE_MAX_ROTATE"] = "2"
                 self.assertEqual(trae_settings.max_rotate(tmp), 2)
 
+    def test_deprecated_cn_legacy_models_skipped_in_probe(self):
+        import trae_probe
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = trae_probe.health_path()
+            trae_probe.set_health_path(os.path.join(tmp, "model_health.json"))
+            try:
+                legacy = [
+                    {"key": m, "realm": "cn"} for m in (
+                        "seed_m8", "Doubao_1_5_thinking_pro", "deepseek-R1",
+                        "deepseek-V3", "deepseek-V3-0324", "argon",
+                    )
+                ]
+                with mock.patch.object(trae_probe, "probe_one") as m_probe:
+                    res = trae_probe.probe_models(accounts=[], models=legacy, force=True)
+                    self.assertEqual(m_probe.call_count, 0, "deprecated CN legacy models must never be probed")
+                    self.assertEqual(res["summary"]["skipped"], 6)
+                    for row in res["results"]:
+                        self.assertEqual(row["status"], "deprecated")
+                        self.assertFalse(row["ok"])
+            finally:
+                trae_probe.set_health_path(old_path)
+
 
 if __name__ == "__main__":
     unittest.main()
