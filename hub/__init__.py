@@ -32,12 +32,12 @@ ENGINE_META = {
     },
     "qd": {
         "label": "Qoder", "dir": "qd", "entry": "qoder_proxy.py",
-        "module": "qoder_proxy", "port": 8812, "version": "1.9.14", "icon": "qd",
+        "module": "qoder_proxy", "port": 8812, "version": "1.10.10", "icon": "qd",
         "service": "qoder-proxy",
     },
     "trae": {
         "label": "Trae", "dir": "trae", "entry": "trae_proxy.py",
-        "module": "trae_proxy", "port": 8813, "version": "1.7.2", "icon": "trae",
+        "module": "trae_proxy", "port": 8813, "version": "1.15.0", "icon": "trae",
         "service": "trae2api-hub",
     },
 }
