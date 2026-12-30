@@ -149,6 +149,55 @@ class TraeRiskFixesTest(unittest.TestCase):
             finally:
                 trae_probe.set_health_path(old_path)
 
+    def test_deprecated_health_entries_normalized_on_load_and_persisted(self):
+        import json
+        import trae_probe
+        legacy_names = (
+            "seed_m8", "Doubao_1_5_thinking_pro", "deepseek-R1",
+            "deepseek-V3", "deepseek-V3-0324", "argon",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            hpath = os.path.join(tmp, "model_health.json")
+            stale = {
+                "updated_at": 1798635688.0,
+                "models": {
+                    "cn": {
+                        m: {
+                            "model": m, "realm": "cn", "ok": False, "status": "error",
+                            "at": 1798635685.0, "elapsed_ms": 104,
+                            "error": "Please update your client to the latest version and try again.",
+                            "reply": "", "prompt_tokens": 0, "completion_tokens": 0, "account": "6347",
+                        } for m in legacy_names
+                    }
+                },
+            }
+            stale["models"]["cn"]["deepseek-v4.1-flash"] = {
+                "model": "deepseek-v4.1-flash", "realm": "cn", "ok": True, "status": "ok",
+                "at": 1798635685.0, "elapsed_ms": 200, "error": "", "reply": "OK",
+                "prompt_tokens": 10, "completion_tokens": 2, "account": "6347",
+            }
+            with open(hpath, "w", encoding="utf-8") as fh:
+                json.dump(stale, fh)
+            old_path = trae_probe.health_path()
+            trae_probe.set_health_path(hpath)
+            try:
+                loaded = trae_probe.load_health(force=True)
+                cn = loaded["models"]["cn"]
+                for m in legacy_names:
+                    self.assertEqual(cn[m]["status"], "deprecated")
+                    self.assertFalse(cn[m]["ok"])
+                    self.assertNotIn("Please update your client", cn[m]["error"])
+                # Non-deprecated entry stays untouched
+                self.assertEqual(cn["deepseek-v4.1-flash"]["status"], "ok")
+                # Verify cleaned state was persisted back to disk
+                with open(hpath, "r", encoding="utf-8") as fh:
+                    on_disk = json.load(fh)
+                for m in legacy_names:
+                    self.assertEqual(on_disk["models"]["cn"][m]["status"], "deprecated")
+                    self.assertNotIn("Please update your client", on_disk["models"]["cn"][m]["error"])
+            finally:
+                trae_probe.set_health_path(old_path)
+
 
 if __name__ == "__main__":
     unittest.main()

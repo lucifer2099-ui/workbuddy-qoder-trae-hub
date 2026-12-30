@@ -31,6 +31,50 @@ def set_health_path(path):
         _cache["data"] = None
 
 
+def _normalize_deprecated_health(data):
+    """Rewrite stale entries for deprecated CN legacy models in place.
+
+    Returns True if any entry was modified so load_health() can persist once.
+    """
+    if not isinstance(data, dict):
+        return False
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return False
+    changed = False
+    clean_error = "legacy llm_raw_chat model disabled (skipped from probe)"
+    for realm, bucket in models.items():
+        if not isinstance(bucket, dict):
+            continue
+        for key, entry in list(bucket.items()):
+            if not is_deprecated_probe_model(key, realm):
+                continue
+            old_status = (entry or {}).get("status") if isinstance(entry, dict) else ""
+            old_err = str((entry or {}).get("error") or "") if isinstance(entry, dict) else ""
+            if (isinstance(entry, dict)
+                    and old_status == "deprecated"
+                    and entry.get("ok") is False
+                    and "please update your client" not in old_err.lower()
+                    and "请升级客户端" not in old_err
+                    and old_err == clean_error):
+                continue
+            bucket[key] = {
+                "model": key,
+                "realm": realm,
+                "ok": False,
+                "status": "deprecated",
+                "at": (entry or {}).get("at") or time.time() if isinstance(entry, dict) else time.time(),
+                "elapsed_ms": 0,
+                "error": clean_error,
+                "reply": "",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "account": (entry or {}).get("account") or "" if isinstance(entry, dict) else "",
+            }
+            changed = True
+    return changed
+
+
 def load_health(force=False):
     path = health_path()
     try:
@@ -48,11 +92,18 @@ def load_health(force=False):
         if not isinstance(data, dict):
             data = {"updated_at": 0, "models": {}}
         data.setdefault("models", {})
+        changed = _normalize_deprecated_health(data)
         _cache.update({"mtime": mtime, "data": data})
-        return data
+    if changed:
+        try:
+            save_health(data)
+        except Exception:
+            pass
+    return data
 
 
 def save_health(data):
+    _normalize_deprecated_health(data)
     path = health_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
