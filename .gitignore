@@ -39,3 +39,6 @@ Thumbs.db
  
 # tsc 增量构建缓存 
 *.tsbuildinfo
+
+# Go uTLS bridge compiled binaries (keep source + go.mod/go.sum)
+hub/engines/wb/bin/*.exe
