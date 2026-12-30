@@ -400,6 +400,9 @@ REALM_CONFIGS = {
                    or "https://openapi.qoder.com.cn",
         "gateway": (_VPC_CN or {}).get("gateway")
                    or "https://gateway.qoder.com.cn",
+        # 桌面端 0.6.12 worker 把 CN openapi 指向 gateway.qoder.com.cn；旧
+        # openapi.qoder.com.cn 仍可用，保留为主、网关为回退。
+        "openapi_fallbacks": ("https://gateway.qoder.com.cn",),
         "website": (_VPC_CN or {}).get("website") or "https://qoder.com.cn",
         "domain": (_VPC_CN or {}).get("domain") or "qoder.com.cn",
         "vpc_instance": (_VPC_CN or {}).get("instance", ""),
@@ -418,14 +421,15 @@ REALM_CONFIGS = {
     },
     "intl": {
         "name": "国际版 (Global)",
-        "openapi": "https://openapi.qoder.sh",
-        # 推理主机取自 0.4.3 客户端的 endpoint 缓存/内置候选（api1 主选，
-        # api2/api3 为官方故障切换域名）：api1 连不上时按顺序切换。
-        # issue #64（逆向官方 0.4.8 的 endpoint 缓存）：国际版把推理与“安全推理”
-        # 拆成两个集群——inference=api3、securityInference=api2；api1 已不在官方
-        # 候选首位（本机实测也常年超时）。这里按官方顺序对齐：api3 主、api2/api1 备。
-        "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api3.qoder.sh",
-        "gateway_fallbacks": ("https://api2.qoder.sh", "https://api1.qoder.sh"),
+        # 桌面端 0.6.12 worker（runtime 1.2.2-hotfix.2）的 global 站点表：
+        #   openApiBaseUrl = https://api.qoder.sh
+        #   gatewayBaseUrl = https://api.qoder.sh/qsvr
+        # 旧 openapi.qoder.sh / api3.qoder.sh 仍作为回退，不再作为首选。
+        "openapi": "https://api.qoder.sh",
+        "openapi_fallbacks": ("https://openapi.qoder.sh",),
+        "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api.qoder.sh",
+        "gateway_fallbacks": ("https://api3.qoder.sh", "https://api2.qoder.sh",
+                             "https://api1.qoder.sh"),
         # 官方另有 securityInference 用途端点（intl=api2）；网关不主动调用，仅记录。
         "security_inference": "https://api2.qoder.sh",
         "website": "https://qoder.com",
@@ -1155,6 +1159,28 @@ def _first_identity_with_vote(realm, account_id, rounds=IDENTITY_VOTE_ROUNDS,
     return picked
 
 
+def cached_machine_identity(realm):
+    """只读已缓存的原生机器身份（内存 → 落盘），绝不触发子进程采样。
+
+    供每次出站请求拼 Cosy-MachineCode/Token/Type 头使用。native_machine_identity()
+    的首次冷启动含 runtime-info 子进程 + 多数表决（秒级），不能放在请求热路径。
+    没有缓存时返回 {}，调用方回退到按账号稳定派生的机器字段。
+    """
+    now = time.time()
+    hit = _native_ident_cache.get(realm)
+    if hit and now - hit[0] < NATIVE_IDENTITY_TTL and hit[1]:
+        return dict(hit[1])
+    try:
+        if _identity_cache_enabled():
+            stored = _load_identity_cache(realm, now)
+            if stored:
+                _native_ident_cache[realm] = (now, stored)
+                return dict(stored)
+    except Exception:
+        pass
+    return {}
+
+
 def native_machine_identity(realm, account_id, force=False):
     """调用官方原生桥取真实机器身份；任何失败返回 {}（调用方回退派生值）。
 
@@ -1278,6 +1304,25 @@ def campaign_label(c):
     return str(c.get("title_zh") or "").strip() or         str(c.get("campaign_key") or c.get("campaign_id") or "")
 
 
+CAMPAIGN_DESKTOP_LOGIN_HINT = (
+    "若仅在网页注册且从未登录，请用同一账号登录最新版 Qoder 官方桌面端，"
+    "确认新人权益与活动后再刷新；实际资格和积分以上游为准。"
+)
+
+
+def campaign_needs_achievement(c):
+    """Only infer a prerequisite from explicit upstream evidence."""
+    reason = str(c.get("unavailable_reason") or "").upper()
+    status = str(c.get("claim_status") or "").upper()
+    if status in ("CLAIMED", "CLAIMABLE"):
+        return False
+    if reason:
+        return reason == "ACHIEVEMENT_NOT_COMPLETED"
+    return (status == "ACHIEVEMENT_NOT_COMPLETED"
+            or (bool(str(c.get("required_achievement_key") or "").strip())
+                and c.get("achievement_completed") is False))
+
+
 # 活动领取失败码 -> 中文说明（与官方 growth-page/activity-iframe 前端一致）
 _CAMPAIGN_FAILURE_CN = {
     "REDEMPTION_CODE_OUT_OF_STOCK": "今日名额已发完（每日 10:00 刷新，次日再来）",
@@ -1335,6 +1380,10 @@ def openapi_candidates(realm, cfg=None):
     base = str(cfg.get("openapi") or "").rstrip("/")
     if base:
         out.append(base)
+    for host in cfg.get("openapi_fallbacks") or ():
+        host = str(host or "").rstrip("/")
+        if host and host not in out:
+            out.append(host)
     domain = str(cfg.get("domain") or "").strip()
     # 国际版活动平台另有一个可用入口 center.qoder.sh（0.4.3 客户端仍引用；实测
     # intl=200 / cn=401），放在官网域名之前作为回退。
@@ -3143,6 +3192,7 @@ class Account(object):
                 button = button or str(zh.get("buttonText") or en.get("buttonText") or "")
                 if title_zh and desc_zh and detail:
                     break
+            achievement_completed = c.get("achievementCompleted")
             items.append({
                 "title_zh": title_zh,
                 "title_en": title_en,
@@ -3161,7 +3211,8 @@ class Account(object):
                 },
                 "required_achievement_key": str(
                     c.get("requiredAchievementKey") or ""),
-                "achievement_completed": bool(c.get("achievementCompleted")),
+                "achievement_completed": (achievement_completed
+                                          if isinstance(achievement_completed, bool) else None),
                 "unavailable_reason": str(c.get("unavailableReason") or ""),
                 "placements": placements if isinstance(placements, list) else [],
             })
@@ -3259,6 +3310,14 @@ class Account(object):
                     "failure_code": failure, "replayed": False,
                     "redemption_code": code,
                     "message": _CAMPAIGN_FAILURE_CN[failure], "raw": r}
+        benefit = r.get("benefit")
+        amount = benefit.get("amount") if isinstance(benefit, dict) else None
+        if amount is None:
+            amount = r.get("amount")
+        try:
+            amount = max(0, int(amount)) if amount is not None else None
+        except (TypeError, ValueError, OverflowError):
+            amount = 0  # malformed receipt is not evidence of a positive grant
         return {
             "ok": not failure and r.get("success") is not False
                   and status in ("CLAIMED", "GRANTED", "SUCCESS"),
@@ -3268,8 +3327,8 @@ class Account(object):
             "grant_id": str(r.get("grantId") or ""),
             "redemption_code": code,
             "confirming": bool(status == "CLAIMED" and not code),
-            "amount": int(((r.get("benefit") or {}) if isinstance(r.get("benefit"), dict)
-                           else {}).get("amount") or r.get("amount") or 0),
+            "amount": amount if amount is not None else 0,
+            "amount_reported": amount is not None,
             "message": ("已领取" if r.get("replayed") else "领取成功")
                        + (("，兑换码：%s" % code) if code else
                           ("，兑换码发放确认中" if status == "CLAIMED" else "")),
@@ -3366,12 +3425,10 @@ class Account(object):
                 #   ACHIEVEMENT_NOT_COMPLETED=locked）
                 if reason == "REDEMPTION_CODE_OUT_OF_STOCK":
                     pending.append(c)
-                elif reason == "ACHIEVEMENT_NOT_COMPLETED":
+                elif campaign_needs_achievement(c):
                     locked.append(c)
                 elif reason in _CAMPAIGN_FAILURE_CN:
                     errors.append("%s: %s（%s）" % (cname, _CAMPAIGN_FAILURE_CN[reason], reason))
-                elif c.get("achievement_completed") is False:
-                    locked.append(c)
                 continue
             if c["action_type"] and c["action_type"] != "CLAIM_BENEFIT":
                 continue      # VIEW_DETAILS 类活动无需（也不能）领取
@@ -3382,7 +3439,9 @@ class Account(object):
                 continue      # 同人已领（冷却中）：不再重复 POST
             res = self.claim_campaign(cid)
             if res.get("ok"):
-                amount = res.get("amount") or c["benefit"]["amount"] or 0
+                amount = res.get("amount")
+                if amount is None or res.get("amount_reported") is False:
+                    amount = (c.get("benefit") or {}).get("amount") or 0
                 self._stamp_checkin()
                 if res.get("replayed"):
                     already.append(c)
@@ -3419,8 +3478,11 @@ class Account(object):
             # #25-e：已有 CLAIMED 的签到类活动 = 今日已领 -> 本地盖章一次。
             self._stamp_checkin()
         if claimed:
-            msg = "活动领取成功 +%d Credits（%s）" % (
-                earned, "、".join(self.campaign_label(c) for c in claimed))
+            labels = "、".join(self.campaign_label(c) for c in claimed)
+            if earned == 0 and only_kinds == ("", "CREDITS"):
+                msg = "上游确认处理（%s），本次未新增积分" % labels
+            else:
+                msg = "活动领取成功 +%d Credits（%s）" % (earned, labels)
         elif blocked:
             msg = ("同人已领取：同一设备/身份下的其他账号本轮已领过（服务端按人去重，"
                    "failureCode=%s）" % blocked[0].get("failure_code"))
@@ -3440,7 +3502,7 @@ class Account(object):
                           for c in locked),
                 ", ".join(c["campaign_key"] or c["campaign_id"] for c in locked)))
         else:
-            msg = "当前账号暂无可领取的官方活动"
+            msg = "当前账号暂无可领取的官方活动。" + CAMPAIGN_DESKTOP_LOGIN_HINT
         # 有待补货/待完成任务的活动时，把它们附在结论里（一键签到日志要能看到）
         extra = ""
         if pending:
@@ -5095,13 +5157,13 @@ def _roaming_app_dir(cfg):
     return os.path.join(base, cfg["app_dir"])
 
 
-def _load_app_auth(realm):
-    """解出桌面 App auth.v1.dat 的明文 dict；失败抛异常。"""
+def _load_app_auth(realm, path=None):
+    """解出桌面 App auth.v1.dat；终端导入用所选文件同目录的 Local State。"""
     from qoder_sign import chromium_decrypt_v10
     cfg = get_realm_config(realm)
-    app_dir = _roaming_app_dir(cfg)
+    app_dir = os.path.dirname(path) if path else _roaming_app_dir(cfg)
     key = _read_chromium_os_crypt_key(app_dir)
-    with open(os.path.join(app_dir, "auth.v1.dat"), "rb") as fh:
+    with open(path or os.path.join(app_dir, "auth.v1.dat"), "rb") as fh:
         blob = fh.read()
     plain = chromium_decrypt_v10(blob, key)
     data = json.loads(plain.decode("utf-8"))
@@ -5249,43 +5311,71 @@ def scan_desktop_credentials():
 
 
 def import_desktop_credential(path=None, realm=None):
-    """把扫描到的凭证导入账号池。path=None 时导入扫描到的全部有效项。"""
-    if not path:
+    """Only import valid candidates returned by the server-side scanner."""
+    if path is not None and (not isinstance(path, str) or not path or "\x00" in path):
+        raise ValueError("select a credential found by the server scanner")
+    candidates = [item for item in scan_desktop_credentials() if item.get("valid")]
+    if path is None:
         imported, errors = [], []
-        for item in scan_desktop_credentials():
-            if not item.get("valid"):
-                continue
+        for item in candidates:
             try:
-                imported.append(import_desktop_credential(
-                    path=item["path"], realm=item["realm"]))
+                imported.append(_import_scanned_desktop_credential(item))
             except Exception as exc:
                 errors.append("%s/%s: %s" % (item["realm"], item["file"], exc))
         if errors:
             raise RuntimeError("; ".join(errors[:3]))
         return imported
 
-    # 定位该 path 归属的 realm（按扫描结果匹配；否则按目录名猜）
-    target_realm = realm
-    matched = None
-    for item in scan_desktop_credentials():
-        if os.path.abspath(item["path"]) == os.path.abspath(path):
-            matched = item
-            target_realm = item["realm"]
-            break
-    if target_realm not in REALM_CONFIGS:
-        target_realm = "cn"
-    imported_vpc = matched.get("vpcEndpoint") if matched else _cli_path_vpc(
-        target_realm, os.path.dirname(path))
+    # Compare by path, but open the server-discovered path, never the input.
+    def path_key(value):
+        return os.path.normcase(os.path.abspath(value))
+
+    wanted = path_key(path)
+    for item in candidates:
+        if path_key(item["path"]) == wanted:
+            if realm is not None and realm != item["realm"]:
+                break
+            return _import_scanned_desktop_credential(item)
+    raise ValueError("select a credential found by the server scanner")
+
+
+def import_local_credential_file(path, realm, kind="cli"):
+    """Terminal-only custom file import, intentionally never called by HTTP."""
+    if realm not in REALM_CONFIGS or kind not in ("app", "cli"):
+        raise ValueError("choose a valid credential format and realm")
+    if not path or path.startswith(("//", "\\")) or "://" in path:
+        raise ValueError("choose a regular file on the gateway filesystem")
+    path = Path(path).expanduser().resolve(strict=True)
+    if os.name == "nt":
+        import ctypes
+        if not re.fullmatch(r"[A-Za-z]:\\", path.anchor) or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 4:
+            raise ValueError("network drives and UNC paths are not supported")
+    if not path.is_file():
+        raise ValueError("credential path must name a regular file")
+    # VPC identity comes from the configured scanner or explicit account
+    # settings, not from the name of an arbitrary local directory.
+    return _import_desktop_file(str(path), realm, kind, None, custom=True)
+
+
+def _import_scanned_desktop_credential(item):
+    return _import_desktop_file(item["path"], item["realm"], item["kind"], item.get("vpcEndpoint"))
+
+
+def _import_desktop_file(path, target_realm, kind, imported_vpc, *, custom=False):
     cfg = realm_config_for(target_realm, imported_vpc)
+    if custom:
+        companion_name = "Local State" if kind == "app" else "machine_id"
+        companion = Path(path).with_name(companion_name)
+        if companion.is_symlink() or (companion.exists() and not companion.is_file()):
+            raise ValueError("credential companion must be a regular file in the same directory")
 
     token = refresh = ""
     uid = nickname = ""
     user_type = DEFAULT_USER_TYPE
     org_id = org_name = ""
     exp = 0
-    base = os.path.basename(path)
-    if base == "auth.v1.dat":
-        data = _load_app_auth(target_realm)
+    if kind == "app":
+        data = _load_app_auth(target_realm, path=path) if custom else _load_app_auth(target_realm)
         token = str(data.get("token") or "")
         refresh = str(data.get("refreshToken") or "")
         user = data.get("user") or {}
@@ -5362,7 +5452,13 @@ def account_to_export(account):
     return data
 
 
-def build_export_document(accounts, realm=None, include_secrets=True, uids=None):
+# Metadata exports use an allowlist: arbitrary notes and upstream response
+# objects must not become part of a credential-free inventory.
+_EXPORT_METADATA_FIELDS = ("uid", "nickname", "group", "domain", "realm",
+                           "vpcEndpoint", "platform", "expiresAt", "addedAt", "source", "enabled")
+
+
+def build_export_document(accounts, realm=None, include_secrets=False, uids=None):
     wanted = None
     if uids is not None:
         wanted = {str(u) for u in uids}
@@ -5373,11 +5469,8 @@ def build_export_document(accounts, realm=None, include_secrets=True, uids=None)
         if wanted is not None and account.uid not in wanted:
             continue
         row = account_to_export(account)
-        if not include_secrets:
-            row.pop("accessToken", None)
-            row.pop("refreshToken", None)
-            row.pop("personalToken", None)
-        rows.append(row)
+        rows.append(row if include_secrets else
+                    {key: row[key] for key in _EXPORT_METADATA_FIELDS if key in row})
     return {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
