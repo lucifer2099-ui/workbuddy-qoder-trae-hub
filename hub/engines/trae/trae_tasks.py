@@ -251,6 +251,10 @@ def pacing_view(pacing):
     return view
 
 
+#: Fastest safe spacing between two check-in claims from one egress (issue #31).
+MIN_LEGACY_CHECKIN_GAP = 25.0
+
+
 def resolve_manual_checkin_pacing(gap=None, inter_gap=None, interval=None,
                                   jitter=None, pacing=None):
     """手动批量签到的节流解析（与调度器后台的保守默认分开）。
@@ -287,9 +291,16 @@ def resolve_manual_checkin_pacing(gap=None, inter_gap=None, interval=None,
             value = max(0.0, min(MAX_PACING_SECONDS, float(legacy)))
         except (TypeError, ValueError):
             value = 0.0
+        source = "legacy_gap"
+        if value < MIN_LEGACY_CHECKIN_GAP:
+            # Upstream silently drops same-egress claims fired seconds apart and
+            # the account then loses its daily credit (issue #31). The legacy
+            # 1s gap is clamped to a safe floor instead of trusting the caller.
+            value = MIN_LEGACY_CHECKIN_GAP
+            source = "legacy_gap_clamped"
         result = make_pacing("checkin", interval=value, jitter=0.0)
-        result["source"] = "legacy_gap"
-        return result, result["source"]
+        result["source"] = source
+        return result, source
     result = make_pacing("checkin",
                          interval=DEFAULT_MANUAL_CHECKIN_INTERVAL_SECONDS,
                          jitter=DEFAULT_MANUAL_CHECKIN_JITTER_SECONDS)
@@ -406,6 +417,22 @@ def _name_of(account):
 def _access_token(account):
     return str(getattr(account, "access_token", None)
                or getattr(account, "token", "") or "")
+
+
+def checkin_enabled(account):
+    """Eligibility for the check-in path; INTL capability is reported separately."""
+    return (bool(_access_token(account))
+            and (bool(getattr(account, "enabled", True))
+                 or (getattr(account, "realm", "cn") == "cn"
+                     and getattr(account, "checkin_when_disabled", False) is True)))
+
+
+def _store_checkin_result(account, result, observed_at, logs):
+    try:
+        trae_accounts.update_checkin_cache(
+            account, result, result.get("observed_at", observed_at))
+    except Exception as exc:
+        logs.append("! [%s] 签到状态保存失败：%s" % (_name_of(account), _scrub(exc, 160)))
 
 
 def _refresh_token(account):
@@ -1062,24 +1089,9 @@ def _normalize_benefit(item):
                             if isinstance(value, (bool, int, float, str))}
         if not benefit["total"]:
             benefit["total"] = _as_int(
-                quota.get("credits_limit")
-                or quota.get("advanced_model_request_limit")
+                quota.get("advanced_model_request_limit")
                 or quota.get("premium_model_fast_request_limit")
                 or quota.get("basic_usage_limit"))
-    if not benefit["remain"] and benefit["total"]:
-        item_usage = item.get("usage")
-        if isinstance(item_usage, dict):
-            used_raw = None
-            for ukey in ("used_amount", "consumed_amount", "used",
-                         "credits_used", "advanced_model_request_usage",
-                         "basic_usage"):
-                if item_usage.get(ukey) is not None:
-                    used_raw = item_usage.get(ukey)
-                    break
-            if used_raw is not None:
-                benefit["remain"] = max(0, benefit["total"] - _as_int(used_raw))
-            elif quota.get("credits_limit") is not None and not item_usage:
-                benefit["remain"] = benefit["total"]
     return benefit
 
 
@@ -1164,44 +1176,10 @@ def _digest_entitlement(payload, source=""):
                 if normalized:
                     normalized["name"] = normalized["name"] or str(key)[:80]
                     benefits.append(normalized)
-    remain = 0
-    total = 0
-    usage_summary = None
-    for root in roots:
-        if isinstance(root, dict) and isinstance(root.get("usage_summary"), dict):
-            usage_summary = root.get("usage_summary")
-            break
-    if isinstance(usage_summary, dict) and (
-        usage_summary.get("total_amount") is not None
-        or usage_summary.get("consumed_amount") is not None
-    ):
-        total = _as_int(usage_summary.get("total_amount"))
-        consumed = _as_int(usage_summary.get("consumed_amount"))
-        remain = max(0, total - consumed)
-        if not total:
-            tb = _first_number(roots, ("total_balance",))
-            if tb:
-                remain = tb
-                total = tb
-    else:
-        tb = _first_number(roots, ("total_balance",))
-        if not tb:
-            for root in roots:
-                bs = root.get("balance_summary") if isinstance(root, dict) else None
-                if isinstance(bs, list):
-                    tb = sum(_as_int(x.get("total_balance")) for x in bs if isinstance(x, dict))
-                    if tb:
-                        break
-        if tb:
-            remain = tb
-            total = _first_number(roots, ("total", "total_amount", "size",
-                                          "quota", "total_quota", "limit")) or tb
-        else:
-            remain = _first_number(roots, ("remain", "remaining", "balance",
-                                           "total_balance", "credits",
-                                           "credit", "quota_remain"))
-            total = _first_number(roots, ("total", "total_amount", "size",
-                                          "quota", "total_quota", "limit"))
+    remain = _first_number(roots, ("remain", "remaining", "balance",
+                                   "credits", "credit", "quota_remain"))
+    total = _first_number(roots, ("total", "size", "quota", "total_quota",
+                                  "limit"))
     if not remain and benefits:
         remain = sum(b["remain"] for b in benefits)
     if not total and benefits:
@@ -1485,7 +1463,8 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
     """
     started = time.time()
     client = _client_module()
-    targets = _iter_accounts(pool=pool, accounts=accounts)
+    targets = (a for a in _iter_accounts(pool=pool, accounts=accounts, include_disabled=True)
+               if checkin_enabled(a))
     pacing = _ensure_pacing(pacing, "checkin")
     waits = []
     paced_seconds = 0.0
@@ -1525,6 +1504,7 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                 logs.append("… 签到节流：等待 %.1f 秒后处理 [%s]"
                             % (delay, name))
         calls_made += 1
+        observed_at = time.time()
         try:
             res = client.claim_checkin(account, realm="cn")
         except Exception as exc:                       # noqa: BLE001
@@ -1555,14 +1535,7 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
             logs.append("! [%s] 签到未生效（%s）：%s"
                         % (name, _ent.get("error_type"), res.get("message") or "未知原因"))
         snapshot[uid] = dict(res)
-        try:
-            account.extra = dict(getattr(account, "extra", {}) or {})
-            account.extra["checkin"] = {
-                "at": _iso(), "checked_in": bool(res.get("checked_in")),
-                "credits": res.get("credits"), "earned_credit": res.get("earned_credit") or 0,
-            }
-        except Exception:
-            pass
+        _store_checkin_result(account, res, observed_at, logs)
     ok = failed == 0
     finished = time.time()
     summary = ("每日签到：新签 %d，已签 %d，跳过 %d，失败 %d，到账 %s"
@@ -2066,7 +2039,7 @@ def run_task(code, pool=None, accounts=None, trigger="manual", pacing=None,
 
 
 def run_all_tasks(pool=None, accounts=None, trigger="manual", codes=None,
-                  pacing=None):
+                  pacing=None, checkin_accounts=None):
     """按固定顺序跑完维护任务（含每日签到），并把本轮摘要写入 last_cycle。
 
     pacing 只传给 daily_checkin（签到错峰）；保活/权益刷新仍按各自的 0.2s
@@ -2080,7 +2053,9 @@ def run_all_tasks(pool=None, accounts=None, trigger="manual", codes=None,
         # 签到节流只用于 daily_checkin；保活/权益刷新沿用各自的 0.2s 默认，
         # 避免调度巡检被 45~120s 的签到错峰拖慢。
         task_pacing = pacing if code == "daily_checkin" else None
-        result = run_task(code, pool=pool, accounts=accounts, trigger=trigger,
+        task_accounts = (checkin_accounts if code == "daily_checkin"
+                         and checkin_accounts is not None else accounts)
+        result = run_task(code, pool=pool, accounts=task_accounts, trigger=trigger,
                           pacing=task_pacing)
         results[code] = result
         ok = bool(result.get("ok")) and ok
@@ -2522,6 +2497,11 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                 "error": "account not found", "message": "未找到账号",
                 "claimed": [], "next_available_at": None,
                 "next_available_note": "", "credits": {"ok": False}}
+    if not checkin_enabled(account):
+        msg = "账号已停用或缺少凭证，跳过签到"
+        return {"ok": False, "logs": ["— " + msg], "earned_credit": 0,
+                "message": msg, "claimed": [], "credits": {"ok": False},
+                "skipped": True, "next_available_at": None, "next_available_note": ""}
     realm = getattr(account, "realm", "cn")
     if realm != "cn":
         return {"ok": False, "logs": ["— [%s] 国际版没有每日签到接口，跳过"
@@ -2530,6 +2510,7 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                 "claimed": [], "credits": {"ok": False}, "skipped": True,
                 "next_available_at": None, "next_available_note": ""}
     client = _client_module()
+    observed_at = time.time()
     import trae_risk_guard as _trg
     _acc_dir = _trg.accounts_dir_of(account)
     _uid = _uid_of(account)
@@ -2566,6 +2547,7 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
     else:
         _ent = _trg.record_checkin_failure(_acc_dir, _uid, res.get("message") or "", status=res.get("status") or 0)
         logs.append("! [%s] 签到未生效（%s）：%s" % (name, _ent.get("error_type"), res.get("message") or "未知原因"))
+    _store_checkin_result(account, res, observed_at, logs)
     return {
         "ok": bool(res.get("ok")),
         "logs": logs,
@@ -2591,7 +2573,7 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
     若要按 issue #6 的 45~120s 错峰，显式传 interval=45, jitter=75、
     pacing=...，或设置 TRAE_MANUAL_CHECKIN_*。
     """
-    targets = [a for a in (targets or []) if a is not None]
+    targets = [a for a in (targets or []) if a is not None and checkin_enabled(a)]
     pacing, pacing_source = resolve_manual_checkin_pacing(
         gap=gap, inter_gap=inter_gap, interval=interval, jitter=jitter,
         pacing=pacing)
@@ -2620,6 +2602,7 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
                 logs.append("… 签到节流：等待 %.1f 秒后处理 [%s]"
                             % (delay, name))
         calls_made += 1
+        observed_at = time.time()
         try:
             res = _client_module().claim_checkin(account, realm="cn")
         except Exception as exc:                       # noqa: BLE001
@@ -2643,10 +2626,15 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
             "checked_in": bool(res.get("checked_in")),
             "message": res.get("message") or "",
         })
-        logs.append(("✓ [%s] 今日已签到（积分 %s）" if res.get("already")
-                     else "✓ [%s] 签到成功，到账 +%s（积分 %s）")
-                    % ((name, res.get("credits")) if res.get("already")
-                       else (name, earned, res.get("credits"))))
+        if not ok:
+            logs.append("! [%s] 签到未生效：%s"
+                        % (name, res.get("message") or "未知原因"))
+        elif res.get("already"):
+            logs.append("✓ [%s] 今日已签到（积分 %s）" % (name, res.get("credits")))
+        else:
+            logs.append("✓ [%s] 签到成功，到账 +%s（积分 %s）"
+                        % (name, earned, res.get("credits")))
+        _store_checkin_result(account, res, observed_at, logs)
     pacing_info = pacing_view(pacing)
     pacing_info["source"] = pacing_source
     return {"ok": ok_all, "results": results, "logs": logs,
@@ -2682,7 +2670,10 @@ def run_batch_checkin(targets, gap=None, inter_gap=None, pacing=None,
         gap=gap, inter_gap=inter_gap, interval=interval, jitter=jitter,
         pacing=pacing)
     started = time.time()
-    result = run_all_tasks(accounts=targets, trigger="manual", pacing=pacing)
+    active = [a for a in targets if getattr(a, "enabled", True) and _access_token(a)]
+    result = run_all_tasks(accounts=active, checkin_accounts=targets,
+                           codes=None if active else ("daily_checkin",),
+                           trigger="manual", pacing=pacing)
     pacing_info = pacing_view(pacing)
     pacing_info["source"] = pacing_source
     logs = ["本次执行维护任务（每日签到 / Token 保活 / 权益用量 / 模型目录 / 到期提醒）",
@@ -2690,7 +2681,9 @@ def run_batch_checkin(targets, gap=None, inter_gap=None, pacing=None,
             % (pacing_info["interval"], pacing_info["jitter"],
                pacing_info.get("source") or "-")]
     for code in TASK_ORDER:
-        item = (result.get("results") or {}).get(code) or {}
+        item = (result.get("results") or {}).get(code)
+        if item is None:
+            continue
         logs.append("—— %s：%s" % (TASK_NAMES.get(code, code),
                                   "成功" if item.get("ok") else "失败"))
         logs.extend([l for l in (item.get("logs") or [])

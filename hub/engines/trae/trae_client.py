@@ -38,6 +38,7 @@ import datetime
 import hashlib
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -52,7 +53,8 @@ import trae_fingerprint
 __all__ = [
     "REALMS", "UpstreamError", "auth_headers", "build_chat_body", "open_chat",
     "iter_events", "collect", "chat_once", "refresh_account", "ensure_token",
-    "is_expired", "fetch_model_list", "fetch_usage", "fetch_entitlement", "checkin_status", "claim_checkin",
+    "is_expired", "fetch_model_list", "fetch_remote_models", "fetch_usage",
+    "fetch_entitlement", "checkin_status", "claim_checkin",
     "import_desktop_accounts", "appdata_dir", "user_home",
     "desktop_storage_candidates", "desktop_storage_paths",
     "temp_token_candidates", "decrypt_icube_blob", "decode_auth_blob",
@@ -120,9 +122,16 @@ REALMS = {
 
 PATH_CHAT = "/api/ide/v1/llm_raw_chat"
 PATH_MODEL_LIST = "/api/ide/v1/model_list"
+PATH_REMOTE_MODELS = "/api/remote/v1/models"
 PATH_SESSION_USAGE = "/api/v1/commercial/get_session_usage"
 PATH_ACTIVITY = "/api/v1/commercial/get_user_activity"
 PATH_EXCHANGE_TOKEN = "/cloudide/api/v3/trae/oauth/ExchangeToken"
+PATH_EXCHANGE_TOKEN_V3 = "/trae/api/v3/oauth/ExchangeToken"
+# Issue #37: CN device-bound renewal candidates (SOLO first, then IDE).
+CN_BOUND_CLIENTS = (
+    {"client_id": "en1oxy7wnw8j9n", "platform": "SOLO_PC", "version": "0.1.64"},
+    {"client_id": "ono9krqynydwx5", "platform": "IDE_PC", "version": "3.3.99"},
+)
 PATH_TEMP_TOKEN = "/cloudide/api/v3/trae/GenerateTempToken"
 PATH_ENT_USAGE = "/trae/api/v1/pay/ide_user_ent_usage"
 PATH_ENT_USAGE_V2 = "/trae/api/v2/pay/ide_user_ent_usage"
@@ -146,6 +155,9 @@ ERROR_HINTS = {
 }
 
 DEFAULT_TIMEOUT = 300
+
+#: 官方目录接口按 function 分组返回；这里默认取 chat 面三组（与快照口径一致）。
+REMOTE_MODEL_FUNCTIONS = ("chat_v3", "builder_v3", "builder")
 
 
 # ---------------------------------------------------------------------------
@@ -590,10 +602,16 @@ def auth_headers(account, realm=None):
     headers.update(trae_fingerprint.trae_device_headers(_uid(account)))
     # Browser OAuth binds the token to this session device; do not replace it
     # with the UID-derived legacy identity after account persistence/restart.
-    if account.get("device_id"):
-        headers["X-Device-Id"] = str(account["device_id"])
-    if account.get("machine_id"):
-        headers["X-Machine-Id"] = str(account["machine_id"])
+    raw_dev = str(account.get("device_id") or "")
+    raw_mid = str(account.get("machine_id") or "")
+    if realm == "cn":
+        # Issue #37: CN chat requires a stable 15-digit device id + 64-hex
+        # machine id. Normalize legacy 16/19-digit ids deterministically.
+        raw_dev, raw_mid = trae_fingerprint.cn_chat_device(_uid(account), raw_dev, raw_mid)
+    if raw_dev:
+        headers["X-Device-Id"] = raw_dev
+    if raw_mid:
+        headers["X-Machine-Id"] = raw_mid
     headers["X-Request-Id"] = trae_fingerprint.trae_request_id()
     return headers
 
@@ -1111,6 +1129,237 @@ def refresh_account(account, timeout=30, force=False, ignore_backoff=False):
     return fresh
 
 
+def _new_device_key_pems():
+    """Generate an ECDSA P-256 device key pair as (private SEC1 PEM, public SPKI PEM)."""
+    try:
+        from trae_oauth import generate_device_key
+        _scalar, private_pem, public_pem, _point = generate_device_key()
+        return private_pem, public_pem
+    except Exception:
+        # trae_oauth is optional in some deployments; generate with pure client math.
+        import secrets as _secrets
+        d = _secrets.randbelow(P256_N - 1) + 1
+        x, y = p256_public_point(d)
+        # SEC1 ECPrivateKey with P-256 OID
+        oid = bytes.fromhex("06072a8648ce3d0201") + bytes.fromhex("06082a8648ce3d030107")
+        priv_der = (b"\x30" + bytes([1 + 1 + 1 + 32 + 2 + len(oid) + 2 + 67]) + b"\x02\x01\x01\x04\x20"
+                    + d.to_bytes(32, "big") + b"\xa0" + bytes([len(oid)]) + oid
+                    + b"\xa1\x44\x03\x42\x00\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big"))
+        spki_der = (b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+                    b"\x03\x42\x00\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big"))
+        def _pem(label, der):
+            import base64 as _b64
+            body = _b64.b64encode(der).decode("ascii")
+            return "-----BEGIN %s-----\n%s\n-----END %s-----\n" % (
+                label, "\n".join(body[i:i + 64] for i in range(0, len(body), 64)), label)
+        return _pem("EC PRIVATE KEY", priv_der), _pem("PUBLIC KEY", spki_der)
+
+
+def _public_pem_from_private(private_pem):
+    """Derive the SPKI public PEM from an EC P-256 private key PEM (issue #39)."""
+    d = ec_private_key_from_pem(private_pem)
+    x, y = p256_public_point(d)
+    point = b"\x04" + int(x).to_bytes(32, "big") + int(y).to_bytes(32, "big")
+    spki_der = (b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"
+                b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+                b"\x03\x42\x00" + point)
+    body = base64.b64encode(spki_der).decode("ascii")
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
+
+
+def build_cn_bound_proof(path, client_id, refresh_token, private_key_pem,
+                         timestamp=None, nonce=None):
+    """Issue #37: DeviceProof for CN /trae/api/v3/oauth/ExchangeToken.
+
+    Message = POST\n<path>\n<ClientID>\n<RefreshToken>\n<ts seconds>\n<nonce>
+    signed ECDSA-SHA256, ASN.1 DER base64 (verified by current Trae clients).
+    """
+    d = ec_private_key_from_pem(private_key_pem)
+    stamp = int(time.time()) if timestamp is None else int(timestamp)
+    random_part = str(nonce if nonce is not None else secrets.token_hex(16))
+    message = "\n".join(["POST", str(path), str(client_id), str(refresh_token),
+                         str(stamp), random_part]).encode("utf-8")
+    r, s = p256_sign(d, message)
+    return {"Signature": base64.b64encode(der_encode_signature(r, s)).decode("ascii"),
+            "Timestamp": stamp, "Nonce": random_part}
+
+
+def _cn_device_material(account):
+    """Device identity/key used to sign CN bound ExchangeToken.
+
+    Desktop-imported accounts should reuse the local Trae CN client's own
+    device id/machine id/private key: the refresh token is bound to that device
+    (20403 otherwise).  OAuth-created accounts use their persisted key pair.
+    Chat headers are normalized separately to 15-digit/64-hex by cn_chat_device.
+    """
+    account = _as_mapping(account)
+    uid = _uid(account)
+    extra = account.get("extra") if isinstance(account.get("extra"), dict) else {}
+    raw_dev = str(account.get("device_id") or extra.get("device_id") or "").strip()
+    raw_mid = str(account.get("machine_id") or extra.get("machine_id") or "").strip()
+    private_pem = (account.get("privateKeyPEM") or account.get("devicePrivateKeyPEM")
+                   or extra.get("privateKeyPEM") or extra.get("devicePrivateKeyPEM") or "")
+    _dinfo = extra.get("deviceInfo") if isinstance(extra.get("deviceInfo"), dict) else {}
+    if not _dinfo and isinstance(account.get("deviceInfo"), dict):
+        _dinfo = account.get("deviceInfo")
+    public_pem = (account.get("publicKeyPEM") or extra.get("publicKeyPEM")
+                  or extra.get("devicePublicKey") or _dinfo.get("DevicePublicKey") or "")
+    is_oauth_owned = (str(account.get("source") or "").lower() == "oauth"
+                      or bool(extra.get("deviceBound"))
+                      or bool((extra.get("deviceInfo") or {}).get("DevicePublicKey")))
+    local = None
+    if not is_oauth_owned:
+        try:
+            candidates = [d for d in import_desktop_devices() if d.get("realm") == "cn"]
+            local = next((d for d in candidates if uid and str(d.get("uid") or "") == str(uid)), None)
+            if local is None and raw_dev:
+                local = next((d for d in candidates if str(d.get("holderId") or "") == raw_dev), None)
+        except Exception:
+            local = None
+    if local is not None:
+        raw_dev = str(local.get("holderId") or raw_dev or "").strip()
+        raw_mid = str(local.get("machineId") or raw_mid or "").strip()
+        private_pem = str(local.get("privateKeyPEM") or private_pem or "")
+        public_pem = str(local.get("publicKeyPEM") or public_pem or "")
+    if not (raw_dev and raw_mid):
+        normalized_dev, normalized_mid = trae_fingerprint.cn_chat_device(uid, raw_dev, raw_mid)
+        raw_dev = raw_dev or normalized_dev
+        raw_mid = raw_mid or normalized_mid
+    if private_pem and not public_pem:
+        # Never discard a bound private key just because the public half was not
+        # copied onto the protocol object (issue #39): derive it instead.
+        try:
+            public_pem = _public_pem_from_private(private_pem)
+        except Exception:
+            public_pem = ""
+    if not (private_pem and public_pem):
+        private_pem, public_pem = _new_device_key_pems()
+    return {"device_id": raw_dev, "machine_id": raw_mid,
+            "privateKeyPEM": private_pem, "publicKeyPEM": public_pem,
+            "source": "local-desktop" if local is not None else "account"}
+
+
+def _exchange_fresh(parsed, account, refresh, realm, used, proof_used=False):
+    """Validate an ExchangeToken payload and build the refreshed account dict."""
+    ensure_personal_account(parsed)
+    result = parsed.get("Result") if isinstance(parsed, dict) else None
+    if not isinstance(result, dict):
+        result = parsed if isinstance(parsed, dict) else {}
+    token = result.get("Token") or result.get("token")
+    if not token:
+        code = (parsed or {}).get("Code") or (parsed or {}).get("code") or "refresh_failed"
+        message = ((parsed or {}).get("Message") or (parsed or {}).get("message")
+                   or "ExchangeToken 未返回 Token")
+        raise UpstreamError(code, message, None, payload=parsed)
+    fresh = dict(account)
+    fresh["token"] = token
+    fresh["refreshToken"] = result.get("RefreshToken") or result.get("refresh_token") or refresh
+    expired_iso = _ms_to_iso(result.get("TokenExpireAt"))
+    if expired_iso:
+        fresh["expiredAt"] = expired_iso
+    refresh_iso = _ms_to_iso(result.get("RefreshExpireAt"))
+    if refresh_iso:
+        fresh["refreshExpiredAt"] = refresh_iso
+    if result.get("TokenExpireDuration") is not None:
+        fresh["tokenExpireDuration"] = result.get("TokenExpireDuration")
+    if result.get("UserJwt"):
+        fresh["userJwt"] = result.get("UserJwt")
+    fresh["realm"] = realm
+    fresh["refreshedAt"] = datetime.datetime.now(datetime.timezone.utc) \
+        .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    fresh["refreshHost"] = used
+    fresh["deviceProofUsed"] = bool(proof_used)
+    return fresh
+
+
+def _try_cn_bound_exchange(account, refresh, timeout=30):
+    """Try device-bound v3 ExchangeToken for CN; return (fresh|None, errors)."""
+    account = _as_mapping(account)
+    material = _cn_device_material(account)
+    device_info = {
+        "DeviceID": material["device_id"],
+        "MachineID": material["machine_id"],
+        "DeviceType": "PC",
+        "DeviceName": "",
+        "DeviceModel": "",
+        "DevicePublicKey": material["publicKeyPEM"],
+        "DeviceBrand": trae_fingerprint.trae_device_brand(),
+        "DeviceCPU": "AMD",
+        "OSInfo": "Windows",
+        "OSVersion": "10.0.22631",
+    }
+    errors = []
+    for host in _hosts(account, "cn", "account"):
+        url = host + PATH_EXCHANGE_TOKEN_V3
+        for spec in CN_BOUND_CLIENTS:
+            client_id = spec["client_id"]
+            version = spec["version"]
+            info = dict(device_info, PlatformCode=spec["platform"], ClientVersion=version)
+            try:
+                proof = build_cn_bound_proof(PATH_EXCHANGE_TOKEN_V3, client_id,
+                                             refresh, material["privateKeyPEM"])
+            except Exception as exc:
+                errors.append("proof: %s" % str(exc)[:100])
+                continue
+            payload = {
+                "ClientID": client_id,
+                "ClientSecret": "",
+                "RefreshToken": refresh,
+                "DeviceInfo": info,
+                "DeviceProof": proof,
+                "IDEVersion": version,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": REALMS["cn"]["ua"],
+                "x-cloudide-token": "",
+            }
+            access = _token(account)
+            if access:
+                headers["Authorization"] = "Cloud-IDE-JWT " + access
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            try:
+                with _open(req, timeout) as resp:
+                    parsed = json.loads(_decode(resp.read()) or "{}")
+            except urllib.error.HTTPError as exc:
+                try:
+                    err = _http_error(exc)
+                except Exception as conv_exc:
+                    err = conv_exc
+                errors.append("bound %s HTTP %s: %s" % (client_id, exc.code,
+                                                         str(err)[:140]))
+                continue
+            except Exception as exc:
+                errors.append("bound %s: %s" % (client_id, str(exc)[:120]))
+                continue
+            if not isinstance(parsed, dict) or not (
+                    (parsed.get("Result") or {}).get("Token") if isinstance(parsed.get("Result"), dict) else None
+                    or parsed.get("token") or parsed.get("Token")):
+                code = parsed.get("Code") if isinstance(parsed, dict) else ""
+                msg = parsed.get("Message") if isinstance(parsed, dict) else ""
+                errors.append("bound %s rejected: %s %s" % (client_id, code, str(msg)[:100]))
+                continue
+            try:
+                fresh = _exchange_fresh(parsed, account, refresh, "cn", url, proof_used=True)
+            except UpstreamError as exc:
+                errors.append("bound %s parse: %s" % (client_id, str(exc)[:100]))
+                continue
+            fresh.update({
+                "device_id": material["device_id"],
+                "machine_id": material["machine_id"],
+                "privateKeyPEM": material["privateKeyPEM"],
+                "publicKeyPEM": material["publicKeyPEM"],
+                "deviceInfo": info,
+                "deviceProofClient": client_id,
+                "deviceBound": True,
+            })
+            return fresh, errors
+    return None, errors
+
+
 def _refresh_account_request(account, timeout=30, key=None):
     """真正发 ExchangeToken 的实现（refresh_account 负责失败退避）。
 
@@ -1126,6 +1375,22 @@ def _refresh_account_request(account, timeout=30, key=None):
     refresh = account.get("refreshToken") or account.get("refresh_token")
     if not refresh:
         raise UpstreamError("no_refresh_token", "账号缺少 refreshToken，无法刷新", None)
+    # Issue #37: CN first tries the device-bound v3 ExchangeToken (JWT bound
+    # to a stable 15-digit device + 64-hex machine + persisted P-256 key).
+    # It falls back to the legacy /cloudide endpoint for compatibility; the
+    # generated device key/id are persisted either way so the next refresh can
+    # upgrade the account to a bound token.
+    bound_errors = []
+    material = None
+    if realm == "cn" and (os.environ.get("TRAE_CN_DEVICE_BIND", "1").strip().lower()
+                          not in ("0", "false", "off", "no")):
+        try:
+            bound, bound_errors = _try_cn_bound_exchange(account, refresh, timeout=timeout)
+        except Exception as exc:
+            bound, bound_errors = None, ["bound exception: %s" % str(exc)[:140]]
+        if bound is not None:
+            return bound
+        material = _cn_device_material(account)
     payload = {
         "ClientID": CLIENT_ID,
         "RefreshToken": refresh,
@@ -1133,7 +1398,7 @@ def _refresh_account_request(account, timeout=30, key=None):
         "UserID": _uid(account),
     }
     # INTL 客户端会带设备证明（iCubeAuthInfo://icube-dc 私钥 + ECDSA-SHA256）。
-    # 没有私钥时不带，CN 也不需要（Lead 实测 CN 不带也能刷）。
+    # CN uses the v3 device-bound path above; legacy fallback stays compatible.
     proof = None
     if realm == "intl":
         device = _resolve_device_credentials(account, realm)
@@ -1169,36 +1434,20 @@ def _refresh_account_request(account, timeout=30, key=None):
             raise last_exc
         raise _network_error([h + PATH_EXCHANGE_TOKEN for h in hosts], last_exc)
 
-    # Reject an unexpected tenant response before flattening away its metadata.
-    ensure_personal_account(parsed)
-    result = parsed.get("Result") if isinstance(parsed, dict) else None
-    if not isinstance(result, dict):
-        result = parsed if isinstance(parsed, dict) else {}
-    token = result.get("Token") or result.get("token")
-    if not token:
-        code = (parsed or {}).get("Code") or (parsed or {}).get("code") or "refresh_failed"
-        message = ((parsed or {}).get("Message") or (parsed or {}).get("message")
-                   or "ExchangeToken 未返回 Token")
-        raise UpstreamError(code, message, None, payload=parsed)
-
-    fresh = dict(account)
-    fresh["token"] = token
-    fresh["refreshToken"] = result.get("RefreshToken") or result.get("refresh_token") or refresh
-    expired_iso = _ms_to_iso(result.get("TokenExpireAt"))
-    if expired_iso:
-        fresh["expiredAt"] = expired_iso
-    refresh_iso = _ms_to_iso(result.get("RefreshExpireAt"))
-    if refresh_iso:
-        fresh["refreshExpiredAt"] = refresh_iso
-    if result.get("TokenExpireDuration") is not None:
-        fresh["tokenExpireDuration"] = result.get("TokenExpireDuration")
-    if result.get("UserJwt"):
-        fresh["userJwt"] = result.get("UserJwt")
-    fresh["realm"] = realm
-    fresh["refreshedAt"] = datetime.datetime.now(datetime.timezone.utc) \
-        .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-    fresh["refreshHost"] = used
-    fresh["deviceProofUsed"] = bool(isinstance(proof, dict) and "DeviceProof" in proof)
+    fresh = _exchange_fresh(parsed, account, refresh, realm, used,
+                            proof_used=bool(isinstance(proof, dict) and "DeviceProof" in proof))
+    if realm == "cn":
+        if material is None:
+            material = _cn_device_material(account)
+        fresh.update({
+            "device_id": material["device_id"],
+            "machine_id": material["machine_id"],
+            "privateKeyPEM": material["privateKeyPEM"],
+            "publicKeyPEM": material["publicKeyPEM"],
+            "deviceBound": False,
+        })
+        if bound_errors:
+            fresh["deviceBindError"] = "; ".join(bound_errors)[-400:]
     return fresh
 
 
@@ -1279,6 +1528,121 @@ def fetch_model_list(account, realm=None, type="chat"):
     return [m for m in models if isinstance(m, dict)]
 
 
+def _model_functions(functions=None):
+    """把 functions 参数归一成非空字符串列表（去重保序）。"""
+    if functions is None:
+        return list(REMOTE_MODEL_FUNCTIONS)
+    if isinstance(functions, str):
+        raw = [part.strip() for part in functions.split(",")]
+    elif isinstance(functions, (list, tuple, set)):
+        raw = [str(part).strip() for part in functions]
+    else:
+        raise UpstreamError("param", "functions 必须是字符串或列表", 400)
+    out = []
+    for item in raw:
+        if item and item not in out:
+            out.append(item)
+    return out or list(REMOTE_MODEL_FUNCTIONS)
+
+
+class _CatalogNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # Never send the authenticated request to a Location target.
+
+
+def _open_catalog(req, timeout, proxy=None):
+    proxies = {"http": proxy, "https": proxy} if proxy else _proxy_map()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies),
+                                         _CatalogNoRedirect())
+    return opener.open(req, timeout=timeout)
+
+
+# Catalog authentication is confined to exact HTTPS origins, not account overrides.
+_REMOTE_CATALOG_ORIGINS = {
+    "cn": ("https://trae-api-cn.mchost.guru",),
+    "intl": ("https://core-normal.traeapi.us", "https://core-normal.trae.ai",
+             "https://coresg-normal.trae.ai"),
+}
+_CATALOG_BODY_LIMIT = 2 * 1024 * 1024
+
+
+def _parse_remote_models(raw, funcs):
+    try:
+        if len(raw) > _CATALOG_BODY_LIMIT:
+            raise ValueError("catalog body too large")
+        doc = json.loads(raw)
+        if not isinstance(doc, dict) or doc.get("code") not in (0, None):
+            raise ValueError("invalid response envelope")
+        groups = doc["data"]["list"]
+        if not isinstance(groups, list):
+            raise ValueError("invalid group list")
+        by_function = {}
+        for group in groups:
+            function, models = group["function"], group["models"]
+            if function not in funcs or function in by_function or not isinstance(models, list):
+                raise ValueError("invalid catalog group")
+            by_function[function] = models
+        merged = {}
+        for function in funcs:  # Requested priority, regardless of server order.
+            for model in by_function.get(function, []):
+                name = model["name"]
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("invalid catalog model name")
+                name = name.strip()
+                if name not in merged:
+                    merged[name] = dict(model, name=name, functions=[],
+                                        chat_function=function)
+                if function not in merged[name]["functions"]:
+                    merged[name]["functions"].append(function)
+        if merged:
+            return list(merged.values())
+        raise ValueError("empty catalog")
+    except (KeyError, TypeError, ValueError) as exc:
+        # Upstream may echo credentials or account metadata in error bodies.
+        raise UpstreamError("bad_catalog", "invalid or empty model catalog", None) from exc
+
+
+def fetch_remote_models(account, realm=None, functions=None, timeout=15):
+    """Fetch the account's advisory UI catalog, without redirects or host overrides."""
+    account = _as_mapping(account)
+    account_realm = realm_of(account)
+    realm = normalize_realm(realm) if realm is not None else account_realm
+    if realm != account_realm:
+        raise UpstreamError("catalog_realm", "account catalog realm mismatch", None)
+    funcs = _model_functions(functions)
+    query = urllib.parse.urlencode({"functions": ",".join(funcs)})
+    proxy = account.get("proxy") or account.get("egress") or None
+    headers = auth_headers(account, realm)
+    last = None
+    deadline = time.monotonic() + timeout
+    for origin in _REMOTE_CATALOG_ORIGINS[realm]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        req = urllib.request.Request(origin + PATH_REMOTE_MODELS + "?" + query,
+                                     headers=headers, method="GET")
+        try:
+            with _open_catalog(req, min(remaining, 5), proxy=proxy) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise UpstreamError("catalog_http", "unexpected catalog status", status)
+                raw = resp.read(_CATALOG_BODY_LIMIT + 1)
+            return _parse_remote_models(raw, funcs)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status not in (404, 405):
+                raise UpstreamError("catalog_http", "catalog request rejected", status) from None
+            last = UpstreamError("catalog_http", "catalog route not found", status)
+        except UpstreamError as exc:
+            if exc.code != "bad_catalog":
+                raise
+            last = exc
+        except OSError:
+            last = UpstreamError("catalog_connection", "catalog connection failed", None)
+    raise last or UpstreamError("catalog_connection", "no catalog route", None)
+
+
 def fetch_usage(account, realm=None, timeout=45):
     """会话用量（PROTOCOL 第九节）：返回 get_session_usage 原始 JSON。"""
     realm = normalize_realm(realm or realm_of(account))
@@ -1303,9 +1667,14 @@ def fetch_entitlement(account, realm=None, strict=False, timeout=45):
     realm = normalize_realm(realm or realm_of(account))
     out = {"realm": realm, "ent_usage": None, "pay_status": None, "errors": []}
     ent_path = PATH_ENT_USAGE_V2 if realm == "cn" else PATH_ENT_USAGE
+    # Client-shaped body: full_data/require_usage asks for every entitlement pack
+    # (composition/detail list); CN's ug host is api.trae.cn.
+    ent_body = {"require_usage": True, "req_source": 1, "full_data": True}
     for key, path in (("ent_usage", ent_path), ("pay_status", PATH_PAY_STATUS)):
         try:
-            out[key] = request_json(account, realm, path, {}, base="pay",
+            out[key] = request_json(account, realm, path,
+                                    ent_body if key == "ent_usage" else {},
+                                    base="ug" if key == "ent_usage" else "pay",
                                     timeout=timeout)
         except UpstreamError as exc:
             if strict:
@@ -1348,7 +1717,12 @@ def checkin_status(account, realm=None, timeout=30):
     return data
 
 
-def claim_checkin(account, realm=None, timeout=30):
+#: Upstream drops rapid same-egress claims and flips the status late; re-claim once.
+CHECKIN_CONFIRM_DELAY_SECONDS = 20.0
+CHECKIN_CONFIRM_ATTEMPTS = 2
+
+
+def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=None):
     """领取每日签到；返回统一结构：
 
       {"ok": bool, "checked_in": bool, "already": bool,
@@ -1359,23 +1733,40 @@ def claim_checkin(account, realm=None, timeout=30):
     """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
+    observed_at = time.time()
     before = checkin_status(account, realm, timeout=timeout)
-    if before.get("checked_in"):
+    if before.get("checked_in") is True:
         return {"ok": True, "checked_in": True, "already": True,
                 "credits": int(before.get("credits") or 0),
-                "earned_credit": 0,
+                "earned_credit": 0, "observed_at": observed_at,
                 "message": "今日已签到（积分 %s）" % int(before.get("credits") or 0),
                 "raw": before}
     body = {"req_source": _checkin_req_source(realm)}
-    raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
-                       timeout=timeout)
-    after = checkin_status(account, realm, timeout=timeout)
+    delay = (CHECKIN_CONFIRM_DELAY_SECONDS if confirm_delay is None
+             else float(confirm_delay))
+    tries = (CHECKIN_CONFIRM_ATTEMPTS if attempts is None
+             else max(1, int(attempts)))
+    raw = after = None
+    observed_at = time.time()
+    for attempt in range(tries):
+        raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
+                           timeout=timeout)
+        observed_at = time.time()
+        after = checkin_status(account, realm, timeout=timeout)
+        if after.get("checked_in") is True:
+            break
+        # Upstream answers code:0 while silently dropping rapid claims from one
+        # egress, and the status flip lags by ~20s. Re-claim after a pause
+        # instead of reporting a failure that costs the account its daily credit.
+        if attempt + 1 < tries and delay > 0:
+            time.sleep(delay)
     before_credits = int(before.get("credits") or 0)
     after_credits = int(after.get("credits") or 0)
     earned = max(0, after_credits - before_credits)
-    ok = bool(after.get("checked_in")) and (not isinstance(raw, dict)
-                                            or raw.get("code") in (0, None))
-    return {"ok": ok, "checked_in": bool(after.get("checked_in")),
+    checked = after.get("checked_in")
+    ok = checked is True and (not isinstance(raw, dict) or raw.get("code") in (0, None))
+    return {"ok": ok, "checked_in": checked if isinstance(checked, bool) else None,
+            "observed_at": observed_at,
             "already": False, "credits": after_credits,
             "earned_credit": earned,
             "message": (("签到成功（积分 %s）" % after_credits) if ok
@@ -2139,6 +2530,19 @@ def import_desktop_devices():
             continue
         if not isinstance(storage, dict):
             continue
+        # The logged-in uid and telemetry machine id belong to this profile's
+        # device key (issue #37: bound ExchangeToken requires the same device).
+        owner_uid = ""
+        try:
+            auth_blob = storage.get("iCubeAuthInfo://icube.cloudide")
+            if auth_blob:
+                auth_body = (auth_blob if isinstance(auth_blob, dict)
+                             else decrypt_icube_blob(auth_blob))
+                if isinstance(auth_body, dict):
+                    owner_uid = str(auth_body.get("userId") or auth_body.get("uid") or "")
+        except Exception:
+            owner_uid = ""
+        machine_id = str(storage.get("telemetry.machineId") or "")
         for key, value in storage.items():
             if not isinstance(key, str) or not key.startswith("iCubeAuthInfo://icube-dc"):
                 continue
@@ -2157,6 +2561,8 @@ def import_desktop_devices():
             devices.append({
                 "realm": entry["realm"],
                 "holderId": holder,
+                "uid": owner_uid,
+                "machineId": machine_id,
                 "privateKeyPEM": pem,
                 "publicKeyPEM": body.get("publicKeyPEM"),
                 "source": entry["path"],
