@@ -175,19 +175,94 @@ def set_desktop_chat_compat(accounts_dir, enabled):
     return enabled
 
 
+DEFAULT_ACCOUNT_MAX_CONCURRENT = 1
+GATEWAY_RATE_PER_MIN_KEY = "gateway_rate_per_min"
+DEFAULT_GATEWAY_RATE_PER_MIN = 120
+MAX_GATEWAY_RATE_PER_MIN = 6000
+DEFAULT_REASONING_EFFORT_KEY = "default_reasoning_effort"
+DEFAULT_REASONING_EFFORT_MODE = "catalog"
+VALID_DEFAULT_REASONING_EFFORTS = ("catalog", "off", "high")
+
+
 def account_max_concurrent(accounts_dir):
     """How many chat requests one upstream account may run at once.
 
-    0 (the default) means unlimited: dispatch behaves exactly as upstream does.
-    Anything unreadable falls back to 0 rather than to a limit, so a hand-edited
-    settings.json can never silently throttle a working install.
+    Defaults to 1 to avoid slamming a single account with overlapping
+    requests (risk-control protection). Explicit 0 means unlimited.
     """
-    value = load(accounts_dir).get(ACCOUNT_MAX_CONCURRENT_KEY)
+    data = load(accounts_dir)
+    if ACCOUNT_MAX_CONCURRENT_KEY not in data:
+        return DEFAULT_ACCOUNT_MAX_CONCURRENT
+    value = data.get(ACCOUNT_MAX_CONCURRENT_KEY)
     if isinstance(value, bool) or not isinstance(value, int):
-        return 0
+        return DEFAULT_ACCOUNT_MAX_CONCURRENT
     if value < 0 or value > ACCOUNT_MAX_CONCURRENT_MAX:
-        return 0
+        return DEFAULT_ACCOUNT_MAX_CONCURRENT
     return value
+
+
+def gateway_rate_per_min(accounts_dir):
+    """Gateway-level chat request rate limit per minute (0 = unlimited).
+
+    Env override WB_GATEWAY_RATE_PER_MIN takes precedence; default is 120 RPM.
+    """
+    env_raw = os.environ.get("WB_GATEWAY_RATE_PER_MIN")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            v = int(env_raw.strip())
+            if 0 <= v <= MAX_GATEWAY_RATE_PER_MIN:
+                return v
+        except ValueError:
+            pass
+    data = load(accounts_dir)
+    if GATEWAY_RATE_PER_MIN_KEY not in data:
+        return DEFAULT_GATEWAY_RATE_PER_MIN
+    value = data.get(GATEWAY_RATE_PER_MIN_KEY)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DEFAULT_GATEWAY_RATE_PER_MIN
+    if value < 0 or value > MAX_GATEWAY_RATE_PER_MIN:
+        return DEFAULT_GATEWAY_RATE_PER_MIN
+    return value
+
+
+def set_gateway_rate_per_min(accounts_dir, value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("gateway_rate_per_min must be a whole number")
+    if value < 0 or value > MAX_GATEWAY_RATE_PER_MIN:
+        raise ValueError("gateway_rate_per_min out of range")
+    with _lock:
+        data = load(accounts_dir)
+        data[GATEWAY_RATE_PER_MIN_KEY] = value
+        save(accounts_dir, data)
+    return value
+
+
+def default_reasoning_effort(accounts_dir):
+    """Default reasoning_effort policy when client omits the field.
+
+    catalog (default) - use catalog default only; omit if none
+    off               - never inject a default
+    high              - legacy behaviour: catalog default, else "high"
+    """
+    raw = str(load(accounts_dir).get(DEFAULT_REASONING_EFFORT_KEY) or "").strip().lower()
+    if raw in ("off", "none", "0", "false", "no"):
+        return "off"
+    if raw in ("high",):
+        return "high"
+    if raw in ("catalog", "model", "default"):
+        return "catalog"
+    return DEFAULT_REASONING_EFFORT_MODE
+
+
+def set_default_reasoning_effort(accounts_dir, value):
+    v = str(value or "").strip().lower()
+    if v not in VALID_DEFAULT_REASONING_EFFORTS:
+        raise ValueError("default_reasoning_effort must be one of %s" % (VALID_DEFAULT_REASONING_EFFORTS,))
+    with _lock:
+        data = load(accounts_dir)
+        data[DEFAULT_REASONING_EFFORT_KEY] = v
+        save(accounts_dir, data)
+    return v
 
 
 def set_account_max_concurrent(accounts_dir, value):

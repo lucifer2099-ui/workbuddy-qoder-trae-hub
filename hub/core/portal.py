@@ -74,6 +74,14 @@ DEFAULT_ADMIN_DIR = os.path.join(REPO_ROOT, "admin")
 _RECENT_REQUESTS = {}
 _RECENT_LOCK = threading.Lock()
 _DUP_WINDOW = 5.0
+try:
+    _DUP_REJECT_WINDOW = max(0.0, float(os.environ.get("HUB_DUP_REJECT_SECONDS", "0.5") or 0))
+except (TypeError, ValueError):
+    _DUP_REJECT_WINDOW = 0.5
+try:
+    _LARGE_BODY_WARN_BYTES = max(0, int(os.environ.get("HUB_LARGE_BODY_WARN_BYTES", str(200 * 1024)) or 0))
+except (TypeError, ValueError):
+    _LARGE_BODY_WARN_BYTES = 200 * 1024
 
 
 def _request_fingerprint(body):
@@ -1244,7 +1252,13 @@ class PortalHandler(BaseHTTPRequestHandler):
                 body = self._rewrite_model_in_body(body, _resolved)
                 model = _resolved
         # 同一份请求 5 秒内来两次 → 记一条带指纹的日志（客户端重发 vs 网关重试，
-        # 这条日志是唯一可靠的判据）。
+        # 这条日志是唯一可靠的判据）。0.5 秒内的重复 POST 直接拦截，避免客户端
+        # 误双发/风暴把同一条大请求砸向上游。
+        if method == "POST" and _LARGE_BODY_WARN_BYTES and len(body) >= _LARGE_BODY_WARN_BYTES:
+            sys.stderr.write(
+                "[portal] large request body=%d bytes model=%s (risk warning; forwarded as-is)\n"
+                % (len(body), model))
+            sys.stderr.flush()
         _fp = _request_fingerprint(body)
         _dup, _gap = _note_duplicate(_fp)
         if _dup:
@@ -1252,6 +1266,17 @@ class PortalHandler(BaseHTTPRequestHandler):
                 "[portal] duplicate request fp=%s model=%s gap=%.1fs (client sent twice?)\n"
                 % (_fp, model, _gap))
             sys.stderr.flush()
+            if (method == "POST" and _DUP_REJECT_WINDOW > 0
+                    and _gap <= _DUP_REJECT_WINDOW
+                    and lower_path(rest) in router.CHAT_PATHS):
+                self._responded = True
+                return self._json(429, {
+                    "error": {
+                        "message": "duplicate request suppressed within %.1fs (fp=%s)" % (_DUP_REJECT_WINDOW, _fp),
+                        "type": "rate_limit_error",
+                        "code": "duplicate_request",
+                    }
+                }, extra_headers=[("Retry-After", "1")])
 
         # ★ 合并 Key 的作用域（对齐 Agent2API 的 per-key 限制思路）：
         #   entry["models"]  / entry["engines"] 为空 = 不限制（旧行为）。
@@ -1434,8 +1459,10 @@ class PortalHandler(BaseHTTPRequestHandler):
                                   requested_realm=_realm0 or "",
                                   header_builder=_stream_headers,
                                   on_done=_stream_done):
-                # 响应已经在 _proxy_stream 里发完了，这里只结束处理
-                return None
+                # 响应已经在 _proxy_stream 里发完了：标记已响应并返回 True，
+                # 防止 _handle_api 误判为「未进入合并模式」而回落默认引擎双发。
+                self._responded = True
+                return True
         # ★ 已经给客户端写过字节（流式半途失败）时**不能再重发**：
         #   否则客户端会收到「第一跳的部分流 + 第二跳的完整流」——
         #   表现就是同一个回答来两遍、工具调用被执行两次。
@@ -1974,6 +2001,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             self.end_headers()
             # 一旦给客户端写出过字节，就不能再重发整个请求（否则客户端收到两遍）
             self._stream_committed = True
+            self._responded = True
             if on_done:
                 on_done(resp.status, reported_realm, attempts)
             _stream_usage = {"in": 0, "out": 0, "total": 0, "seen": False}

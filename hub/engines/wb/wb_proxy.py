@@ -13552,6 +13552,10 @@ def curate_remote_catalog(realm, ids, meta=None):
     return out
 
 
+_CATALOG_AUTH_BACKOFF_SECONDS = 1800.0
+_catalog_auth_backoff = {}  # realm -> (until_epoch, token_prefix)
+
+
 def fetch_remote_product_config(realm):
     """(ids, meta) from the realm's own product-config endpoint, or None.
 
@@ -13567,6 +13571,14 @@ def fetch_remote_product_config(realm):
     if account is None or not account.access_token:
         log("remote catalog: no usable %s account, skipping" % realm)
         return None
+    tok_fp = hashlib.sha256(str(account.access_token).encode("utf-8", "replace")).hexdigest()[:12]
+    backoff = _catalog_auth_backoff.get(realm)
+    if backoff is not None:
+        until, old_fp = backoff
+        if old_fp == tok_fp and time.time() < until:
+            return None
+        if old_fp != tok_fp:
+            _catalog_auth_backoff.pop(realm, None)
     cfg = wb_accounts.get_realm_config(realm)
     url = cfg["chat_upstream"] + REMOTE_CONFIG_PATH
     # The chat UA is the desktop identity the rest of the gateway uses; the
@@ -13581,9 +13593,18 @@ def fetch_remote_product_config(realm):
         try:
             with wb_accounts.urlopen(req, timeout=10, proxy=account.proxy) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code in (401, 403):
+                _catalog_auth_backoff[realm] = (time.time() + _CATALOG_AUTH_BACKOFF_SECONDS, tok_fp)
+                log("remote catalog: %s got HTTP %d, backing off for %ds to avoid blind polling"
+                    % (realm, exc.code, int(_CATALOG_AUTH_BACKOFF_SECONDS)))
+                return None
+            continue
         except Exception as exc:
             last = exc
             continue
+        _catalog_auth_backoff.pop(realm, None)
         parsed = parse_remote_catalog(payload)
         if parsed:
             # Keep the PRO-only map from the same payload; it is what the
@@ -16503,19 +16524,21 @@ def map_reasoning_effort(body, model):
 def default_reasoning_effort_mode():
     """How to fill reasoning_effort when the client left it out.
 
-    high    - catalog default, else "high" (legacy behaviour, default)
-    catalog - catalog default only; leave the field out when the model has none
+    catalog - catalog default only; leave the field out when the model has none (default)
     off     - never inject a default
+    high    - legacy behaviour: catalog default, else "high"
 
-    The forced "high" is what makes deepseek spend the whole round on reasoning
-    and occasionally return no output text (issue #508).
+    The old forced "high" made models spend excess reasoning budget and
+    looked like a non-official client signature when the client sent none.
     """
     raw = os.environ.get("WB_DEFAULT_REASONING_EFFORT", "").strip().lower()
     if raw in ("off", "none", "0", "false", "no"):
         return "off"
     if raw in ("catalog", "model", "default"):
         return "catalog"
-    return "high"
+    if raw == "high":
+        return "high"
+    return wb_settings.default_reasoning_effort(ACCOUNTS_DIR)
 
 
 def model_fixed_effort(model):
@@ -21919,6 +21942,28 @@ def _anthropic_messages_enabled():
         "1", "true", "yes", "on")
 
 # ---------------------------------------------------------------------------
+_GATEWAY_RATE_LOCK = threading.Lock()
+_GATEWAY_RATE_HITS = deque()
+
+
+def _gateway_rate_allow(limit=None, now=None):
+    """Sliding 60s gateway-level RPM limiter (0 = unlimited)."""
+    if limit is None:
+        limit = wb_settings.gateway_rate_per_min(ACCOUNTS_DIR)
+    if limit <= 0:
+        return True, 0.0
+    now = time.monotonic() if now is None else now
+    cutoff = now - 60.0
+    with _GATEWAY_RATE_LOCK:
+        while _GATEWAY_RATE_HITS and _GATEWAY_RATE_HITS[0] <= cutoff:
+            _GATEWAY_RATE_HITS.popleft()
+        if len(_GATEWAY_RATE_HITS) >= limit:
+            retry_after = max(1.0, 60.0 - (now - _GATEWAY_RATE_HITS[0]))
+            return False, retry_after
+        _GATEWAY_RATE_HITS.append(now)
+        return True, 0.0
+
+
 # Per-key concurrency tracking (#359)
 # ---------------------------------------------------------------------------
 _key_active_concurrency = {}
@@ -28270,6 +28315,20 @@ class Handler(BaseHTTPRequestHandler):
                 if is_messages_route:
                     return self._anthropic_error(403, message, "permission_error")
                 return self._error(403, message, "permission_error")
+        # Check gateway-level RPM limit (default 120 RPM; configurable)
+        rpm_limit = wb_settings.gateway_rate_per_min(ACCOUNTS_DIR)
+        rpm_ok, rpm_wait = _gateway_rate_allow(rpm_limit)
+        if not rpm_ok:
+            message = ("Rate limit reached: gateway exceeded %d requests/min; retry in %.0fs"
+                       % (rpm_limit, rpm_wait))
+            record_error(payload.get("model") or "unknown", 429, message,
+                         stream=payload.get("stream"), key=self._key_id())
+            reset_at = time.time() + rpm_wait
+            if is_messages_route:
+                return self._anthropic_error(429, message, "rate_limit_error",
+                                             reset_at=reset_at)
+            return self._error(429, message, "rate_limit_error",
+                               reset_at=reset_at)
         # Check per-key concurrency limit (#359)
         key_ok, cur_key_conc, max_key_conc = _acquire_key_slot(self.key_entry)
         if not key_ok:
